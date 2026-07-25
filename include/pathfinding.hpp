@@ -81,7 +81,7 @@ inline PathResult reconstruct(const Grid& grid, const std::vector<int>& prev,
     // Cộng dồn steps/fuel THỰC (theo Bảng 1), tách biệt khỏi trọng số dùng để
     // tìm đường (weightOf) — vì Dijkstra theo fuel vẫn cần báo cáo đúng steps thật và ngược lại.
     for (size_t i = 0; i + 1 < result.path.size(); ++i) {
-        MoveCost mc = moveCostOf(grid.at(result.path[i]));
+        MoveCost mc = moveCostOf(grid.at(result.path[i+1])); // Target cell
         result.totalSteps += mc.steps;
         result.totalFuel += isRefuelTruck ? 0 : mc.fuel;
     }
@@ -117,11 +117,12 @@ PathResult dijkstra(const Grid& grid, hex::Offset start, hex::Offset goal, bool 
         if (u == goalIdx) break;  // Dijkstra: khoảng cách đã tối ưu ngay khi vừa pop.
 
         hex::Offset uo = hex::indexToOffset(u, grid.width);
-        MoveCost mc = moveCostOf(grid.at(uo));
-        if (!mc.passable) continue;  // không thể xuất phát di chuyển từ ô không đi được (ao)
+        MoveCost mcCurrent = moveCostOf(grid.at(uo));
+        if (!mcCurrent.passable) continue;  // không thể xuất phát di chuyển từ ô không đi được (ao)
 
         for (auto& vo : hex::neighbors(uo, grid.width, grid.height)) {
-            if (!moveCostOf(grid.at(vo)).passable) continue;
+            MoveCost mc = moveCostOf(grid.at(vo)); // Target cell
+            if (!mc.passable) continue;
             long long w = weightOf(mc, isRefuelTruck);
             int v = index(vo);
             if (dist[u] + w < dist[v]) {
@@ -174,11 +175,12 @@ inline PathResult aStarBySteps(const Grid& grid, hex::Offset start, hex::Offset 
         if (u == goalIdx) break;
 
         hex::Offset uo = hex::indexToOffset(u, grid.width);
-        MoveCost mc = moveCostOf(grid.at(uo));
-        if (!mc.passable) continue;
+        MoveCost mcCurrent = moveCostOf(grid.at(uo));
+        if (!mcCurrent.passable) continue;
 
         for (auto& vo : hex::neighbors(uo, grid.width, grid.height)) {
-            if (!moveCostOf(grid.at(vo)).passable) continue;
+            MoveCost mc = moveCostOf(grid.at(vo)); // Target cell
+            if (!mc.passable) continue;
             int v = index(vo);
             long long g = dist[u] + mc.steps;
             if (g < dist[v]) {

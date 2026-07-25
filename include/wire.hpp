@@ -183,7 +183,7 @@ inline std::optional<std::vector<int>> encodeAgentPlan(
         auto dir = directionBetween(cell, target, grid.width, grid.height);
         if (!dir) return std::nullopt;
         out.push_back(*dir);
-        used += hexpath::moveCostOf(grid.cells[cell]).steps;
+        used += hexpath::moveCostOf(grid.cells[target]).steps; // Server evaluates cost using the TARGET cell!
         cell = target;
     }
     if (used > stepsToday) return std::nullopt;

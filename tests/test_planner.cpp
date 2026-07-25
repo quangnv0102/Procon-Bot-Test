@@ -453,6 +453,32 @@ static void testTinyBudgetDoesNotStarveAllButOneAgent() {
                std::to_string(agentsWithRealMoves));
 }
 
+// Test 14: harvestTour phải tận dụng được số bước (ngân sách) còn lại để ghé
+// nhiều điểm thay vì dừng lại sớm như beam search khi phủ xong các loại mới.
+static void testHarvestTourFillsBudget() {
+    Match m = makeMatch(10, 1, {200}, 400);
+    // Các điểm gần nhau, cùng một loại udon (brand = 1).
+    m.destinations = {
+        {Offset{1, 0}, 1, 1},
+        {Offset{2, 0}, 1, 1},
+        {Offset{3, 0}, 1, 1},
+        {Offset{4, 0}, 1, 1},
+        {Offset{5, 0}, 1, 1},
+        {Offset{6, 0}, 1, 1},
+        {Offset{7, 0}, 1, 1},
+        {Offset{8, 0}, 1, 1}
+    };
+    TeamState team;
+    team.agents = {{0, VehicleType::Patrol, Offset{0, 0}, 400}};
+    m.teams = {team};
+    m.startDay();
+
+    auto plan = hexplanner::planTeamDay(m, 0);
+    expect(plan.plannedPieces >= 8, 
+           "harvest-tour: phai nhat duoc >= 8 phan (lap day ngan sach), got " + 
+           std::to_string(plan.plannedPieces));
+}
+
 int main() {
     testMultiStopRoute();
     testNewBrandBeatsMorePieces();
@@ -467,6 +493,7 @@ int main() {
     testAcceptRefuelCandidateMatchesRealBug();
     testDayLeaderRotationCycles();
     testTinyBudgetDoesNotStarveAllButOneAgent();
+    testHarvestTourFillsBudget();
 
     if (failures == 0) {
         std::cout << "ALL TESTS PASSED\n";

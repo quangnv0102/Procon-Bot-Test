@@ -566,6 +566,97 @@ inline RouteResult finalizeNode(const BeamContext& ctx, const std::vector<int>& 
     return best;
 }
 
+inline RouteResult rolloutNode(const BeamContext& ctx, const std::vector<int>& ledger, BeamNode node) {
+    const size_t spotCount = std::min<size_t>(ctx.spotCell.size(), 64);
+    
+    auto stepToNext = [&](bool onlyNewBrand) -> bool {
+        if (std::chrono::steady_clock::now() >= ctx.deadline) return false;
+        uint8_t mask = ctx.router.activeMask(node.t);
+        int bestSpot = -1;
+        double bestSteps = kInf;
+        const PathOption* bestOpt = nullptr;
+        
+        for (size_t s = 0; s < spotCount; ++s) {
+            if (node.visited >> s & 1) continue;
+            if (ledger[s] <= 0) continue;
+            int brand = ctx.match.destinations[s].franchiseId;
+            if (onlyNewBrand && (ctx.todayBrands.count(brand) || node.routeBrands.count(brand))) continue;
+
+            const auto& options = ctx.router.routes(node.cell, node.fuel, mask, ctx.spotCell[s], ctx.budgetSteps);
+            if (!options.empty()) {
+                const auto& opt = options.front();
+                double score = opt.steps - ledger[s] * 2.0;
+                if (node.t + opt.steps <= ctx.budgetSteps && score < bestSteps) {
+                    bestSteps = score;
+                    bestSpot = static_cast<int>(s);
+                    bestOpt = &opt;
+                }
+            }
+        }
+        
+        if (bestSpot >= 0 && bestOpt) {
+            collectAlongPath(ctx, ledger, node, *bestOpt);
+            return true;
+        }
+        return false;
+    };
+
+    auto tryRefill = [&]() -> bool {
+        if (std::chrono::steady_clock::now() >= ctx.deadline) return false;
+        uint8_t mask = ctx.router.activeMask(node.t);
+        int bestHubWait = -1;
+        for (const auto& hub : ctx.router.hubs()) {
+            if (hub.cell < 0 || hub.from > ctx.budgetSteps) continue;
+            for (const auto& option : ctx.router.routes(node.cell, node.fuel, mask, hub.cell, ctx.budgetSteps)) {
+                int arrive = node.t + option.steps;
+                int refillAt = std::max(arrive, hub.from);
+                if (refillAt <= ctx.budgetSteps) {
+                    if (bestHubWait < 0 || refillAt - node.t < bestHubWait) {
+                        bestHubWait = refillAt - node.t;
+                        BeamNode temp = node;
+                        collectAlongPath(ctx, ledger, temp, option);
+                        if (refillAt > arrive) {
+                            temp.actions.push_back(makeWait(refillAt - arrive));
+                            temp.t = refillAt;
+                        }
+                        node = temp;
+                    }
+                    break;
+                }
+            }
+        }
+        if (bestHubWait > 0) {
+            node.fuel = ctx.match.fuelCapacity;
+            return true;
+        }
+        return false;
+    };
+
+    while (true) {
+        if (stepToNext(true)) continue;
+        if (stepToNext(false)) continue;
+        if (node.fuel < ctx.match.fuelCapacity) {
+            if (tryRefill()) continue;
+        }
+        break;
+    }
+    return finalizeNode(ctx, ledger, node);
+}
+
+inline RouteResult harvestTour(const BeamContext& ctx, const hexsim::AgentState& agent,
+                               const std::vector<int>& ledger, const PlannerOptions& opts) {
+    BeamNode node;
+    node.cell = hex::offsetToIndex(agent.pos, ctx.match.grid.width);
+    node.fuel = agent.fuel;
+    node.t = 0;
+    node.visited = 0;
+    node.newMatch = 0;
+    node.newDaily = 0;
+    node.pieces = 0;
+
+    return rolloutNode(ctx, ledger, node);
+}
+
 inline RouteResult beamSearchPatrol(const BeamContext& ctx, const hexsim::AgentState& agent,
                                     const std::vector<int>& ledger, const PlannerOptions& opts) {
     BeamNode root;
@@ -577,7 +668,7 @@ inline RouteResult beamSearchPatrol(const BeamContext& ctx, const hexsim::AgentS
     std::vector<BeamNode> frontier{root};
     const size_t spotCount = std::min<size_t>(ctx.spotCell.size(), 64);
 
-    for (int depth = 0; depth < opts.maxLegs && !frontier.empty(); ++depth) {
+    for (int depth = 0; !frontier.empty(); ++depth) {
         if (std::chrono::steady_clock::now() >= ctx.deadline) break;
         std::vector<BeamNode> children;
         for (const auto& node : frontier) {
@@ -646,9 +737,18 @@ inline RouteResult beamSearchPatrol(const BeamContext& ctx, const hexsim::AgentS
         if (children.empty()) break;
         std::sort(children.begin(), children.end(),
                   [](const BeamNode& a, const BeamNode& b) { return a.beamScore() > b.beamScore(); });
-        if (static_cast<int>(children.size()) > opts.beamWidth) children.resize(opts.beamWidth);
+        
+        int currentBeamWidth = opts.beamWidth;
+        auto now = std::chrono::steady_clock::now();
+        if (now < ctx.deadline) {
+            auto msLeft = std::chrono::duration_cast<std::chrono::milliseconds>(ctx.deadline - now).count();
+            if (msLeft > 2000) currentBeamWidth *= 3;
+            else if (msLeft > 1000) currentBeamWidth *= 2;
+        }
+
+        if (static_cast<int>(children.size()) > currentBeamWidth) children.resize(currentBeamWidth);
         for (const auto& child : children) {
-            RouteResult candidate = finalizeNode(ctx, ledger, child);
+            RouteResult candidate = rolloutNode(ctx, ledger, child);
             if (candidate.score > best.score) best = candidate;
         }
         frontier = std::move(children);
@@ -1351,7 +1451,7 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
 inline std::vector<hexsim::VehicleType> chooseAssignment(
     const hexpath::Grid& grid, const std::vector<hexsim::Destination>& destinations,
     const std::vector<hex::Offset>& starts, const std::vector<int>& stepsPerDay,
-    int fuelCapacity, int simBudgetMsPerDay = 60) {
+    int fuelCapacity, int simBudgetMsPerDay = 60, int players = 1) {
     const int agents = static_cast<int>(starts.size());
     std::vector<std::pair<long long, int>> central;
     for (int i = 0; i < agents; ++i) {

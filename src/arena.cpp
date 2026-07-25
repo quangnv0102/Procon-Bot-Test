@@ -144,7 +144,7 @@ GeneratedMatch generate(std::mt19937_64& rng) {
 void setupTeams(GeneratedMatch& gm, int budgetMs, bool mirror) {
     Match& m = gm.match;
     auto smartKinds = hexplanner::chooseAssignment(m.grid, m.destinations, gm.starts,
-                                                   m.stepsPerDay, m.fuelCapacity, budgetMs);
+                                                   m.stepsPerDay, m.fuelCapacity, budgetMs, 2);
     if (mirror) {  // đấu gương: hai đội cùng cấu hình planner chọn
         TeamState a, b;
         for (int i = 0; i < gm.agents; ++i) {

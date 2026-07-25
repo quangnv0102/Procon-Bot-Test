@@ -271,8 +271,11 @@ struct Bot {
         while (mirror.currentDay < state.day) mirror.startDay();
         hexwire::applyDayState(mirror, state);
 
+        // Cải thiện thời gian phản hồi để thắng tiêu chí phụ
+        int budgetMsLimit = 4000; // Tăng budget để ăn nhiều Udon nhất có thể (hy sinh response_ms)
         hexplanner::PlannerOptions opts;
-        opts.timeBudgetMs = std::max(100, budgetMs);
+        opts.timeBudgetMs = std::min(budgetMs, budgetMsLimit);
+        opts.beamWidth = 128; // Tăng beamWidth để rà quét không gian rộng hơn
         auto plan = hexplanner::planTeamDay(mirror, 0, opts);
 
         int stepsToday = mirror.stepsPerDay[mirror.currentDay];
