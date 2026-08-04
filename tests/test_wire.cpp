@@ -310,7 +310,51 @@ static void testFullPipelineOnOfficialExample() {
     expect(mirror.teams[0].distinctTypesEver.size() == 2, "pipeline: simulator thu đủ 2 loại");
 }
 
+// BTC 2026-08-04: applyDayState phai dong bo ca LOAI XE tu server, khong duoc
+// tin doi hinh MINH DA NOP. Bug that lam mat trang mot tran (m-1482): doi hinh
+// nop muon bi server tra E_STALE_DAY + valid:false, server dung mac dinh TOAN
+// XE TUAN TRA, nhung bot van tuong minh co 1 xe tiep lieu -> lap lo trinh dua
+// vao hub KHONG TON TAI -> can xang -> server tu choi ke hoach 9/10 ngay voi
+// E_NO_FUEL, chi duoc 68 phan (binh thuong 400).
+static void testApplyDayStateSyncsAgentKindFromServer() {
+    hexwire::Setup s;
+    s.width = 3; s.height = 1;
+    s.grid.width = 3; s.grid.height = 1;
+    s.grid.cells.assign(3, hexpath::CellType{hexpath::Terrain::Plains, {}});
+    s.daySteps = {10};
+    s.fuelLimit = 50;
+    s.starts = {hex::Offset{0, 0}, hex::Offset{1, 0}};
+    s.destinations = {{hex::Offset{2, 0}, 0, 1}};
+
+    // Ta NGHI minh co 1 xe tiep lieu (index 1) — giong luc nop doi hinh.
+    std::vector<hexsim::VehicleType> believed = {hexsim::VehicleType::Patrol,
+                                                 hexsim::VehicleType::Refuel};
+    hexsim::Match m = hexwire::buildMirror(s, believed);
+    m.startDay();
+    expect(m.teams[0].agents[1].type == hexsim::VehicleType::Refuel,
+           "kind-sync: truoc khi dong bo, mirror tin theo doi hinh da nop");
+
+    // Nhung SERVER bao ca hai deu la xe tuan tra (kind=0) — doi hinh bi tu choi.
+    hexwire::DayState st;
+    st.day = 0;
+    st.agents = {{0, 0, 50}, {0, 1, 50}};  // {kind, pos, fuel}
+    hexwire::applyDayState(m, st);
+
+    expect(m.teams[0].agents[1].type == hexsim::VehicleType::Patrol,
+           "kind-sync: applyDayState PHAI sua lai loai xe theo server (kind=0 -> tuan tra), "
+           "neu khong planner se lap lo trinh dua vao mot hub khong ton tai");
+    expect(m.teams[0].agents[0].type == hexsim::VehicleType::Patrol,
+           "kind-sync: xe von la tuan tra van phai giu nguyen");
+
+    // Va chieu nguoc lai: server bao co xe tiep lieu thi mirror phai nhan.
+    st.agents = {{0, 0, 50}, {1, 1, 50}};
+    hexwire::applyDayState(m, st);
+    expect(m.teams[0].agents[1].type == hexsim::VehicleType::Refuel,
+           "kind-sync: server bao kind=1 thi mirror phai thanh xe tiep lieu");
+}
+
 int main() {
+    testApplyDayStateSyncsAgentKindFromServer();
     testJsonRoundtrip();
     testDirectionTablesMatchHexGrid();
     testDirectionLabelsMatchOfficialDoc();

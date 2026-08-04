@@ -27,6 +27,20 @@ struct MoveCost {
     bool passable = true;
 };
 
+// Chi phí nhiên liệu/bước LỚN NHẤT có thể trong Bảng 1 dưới đây (Mountain=2,
+// Road mọi trạng thái=2) — dùng để tính trần nhiên liệu THẬT SỰ CẦN THIẾT cho
+// một truy vấn có ngân sách bước giới hạn (ParetoRouter::runDijkstra): không
+// route nào trong đúng N bước có thể tốn quá N*kMaxFuelPerStep nhiên liệu, bất
+// kể fuelCapacity cấu hình trận lớn tới đâu. Giữ cùng file với Bảng 1 để không
+// lệch nhau nếu bảng chi phí đổi.
+constexpr int kMaxFuelPerStep = 2;
+
+// Số BƯỚC nhiều nhất mua được bằng MỘT đơn vị nhiên liệu, theo Bảng 1 dưới
+// đây: đồng bằng cho 2 bước/1 xăng (tốt nhất), đường ùn tắc cũng 4 bước/2 xăng
+// = 2 bước/xăng. Dùng để trả lời "một xe có fuelCap xăng thì đi được xa nhất
+// bao nhiêu bước" mà KHÔNG cần mô phỏng — xem chooseAssignment.
+constexpr int kMaxStepsPerFuel = 2;
+
 // Bảng 1 (chính thức BTC). Ngưỡng đông đúc/ùn tắc đổi theo từng trận nên trạng
 // thái Road phải được cập nhật từ máy chủ mỗi ngày trước khi gọi pathfinding.
 inline MoveCost moveCostOf(const CellType& c) {
@@ -80,8 +94,9 @@ inline PathResult reconstruct(const Grid& grid, const std::vector<int>& prev,
 
     // Cộng dồn steps/fuel THỰC (theo Bảng 1), tách biệt khỏi trọng số dùng để
     // tìm đường (weightOf) — vì Dijkstra theo fuel vẫn cần báo cáo đúng steps thật và ngược lại.
+    // Chi phí tính theo Ô NGUỒN (ô đang đứng khi ra lệnh) — xem quy tắc đầu file.
     for (size_t i = 0; i + 1 < result.path.size(); ++i) {
-        MoveCost mc = moveCostOf(grid.at(result.path[i+1])); // Target cell
+        MoveCost mc = moveCostOf(grid.at(result.path[i]));  // Source cell
         result.totalSteps += mc.steps;
         result.totalFuel += isRefuelTruck ? 0 : mc.fuel;
     }
@@ -121,9 +136,8 @@ PathResult dijkstra(const Grid& grid, hex::Offset start, hex::Offset goal, bool 
         if (!mcCurrent.passable) continue;  // không thể xuất phát di chuyển từ ô không đi được (ao)
 
         for (auto& vo : hex::neighbors(uo, grid.width, grid.height)) {
-            MoveCost mc = moveCostOf(grid.at(vo)); // Target cell
-            if (!mc.passable) continue;
-            long long w = weightOf(mc, isRefuelTruck);
+            if (!moveCostOf(grid.at(vo)).passable) continue;  // không thể đi vào ao
+            long long w = weightOf(mcCurrent, isRefuelTruck);  // chi phí theo ô nguồn (u)
             int v = index(vo);
             if (dist[u] + w < dist[v]) {
                 dist[v] = dist[u] + w;
@@ -179,10 +193,9 @@ inline PathResult aStarBySteps(const Grid& grid, hex::Offset start, hex::Offset 
         if (!mcCurrent.passable) continue;
 
         for (auto& vo : hex::neighbors(uo, grid.width, grid.height)) {
-            MoveCost mc = moveCostOf(grid.at(vo)); // Target cell
-            if (!mc.passable) continue;
+            if (!moveCostOf(grid.at(vo)).passable) continue;  // không thể đi vào ao
             int v = index(vo);
-            long long g = dist[u] + mc.steps;
+            long long g = dist[u] + mcCurrent.steps;  // chi phí theo ô nguồn (u)
             if (g < dist[v]) {
                 dist[v] = g;
                 prev[v] = u;

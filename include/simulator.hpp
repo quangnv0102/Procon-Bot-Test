@@ -84,6 +84,11 @@ struct Match {
 
     int currentDay = -1;  // -1 = chưa bắt đầu; 0-based nội bộ, hiển thị là "Ngày currentDay+1"
     std::vector<std::vector<int>> loadHistory;  // loadHistory[ngày][cellIndex], gộp mọi đội
+    // Vị trí HIỆN TẠI (đầu ngày) các tác nhân đội KHÁC — server cấp qua trường
+    // "others" (mục 4: lưu lượng phải tính theo tất cả các đội). Chỉ có ý
+    // nghĩa trong trận thật (client tự nạp qua applyDayState); rỗng khi mô
+    // phỏng/arena tự sinh (không có đối thủ thật để biết vị trí).
+    std::vector<int> otherAgentCells;
 
     int destIndexAt(const hex::Offset& o) const {
         for (size_t i = 0; i < destinations.size(); ++i)

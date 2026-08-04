@@ -144,7 +144,8 @@ GeneratedMatch generate(std::mt19937_64& rng) {
 void setupTeams(GeneratedMatch& gm, int budgetMs, bool mirror) {
     Match& m = gm.match;
     auto smartKinds = hexplanner::chooseAssignment(m.grid, m.destinations, gm.starts,
-                                                   m.stepsPerDay, m.fuelCapacity, budgetMs, 2);
+                                                   m.stepsPerDay, m.fuelCapacity, budgetMs, 2,
+                                                   m.busyThreshold, m.jamThreshold);
     if (mirror) {  // đấu gương: hai đội cùng cấu hình planner chọn
         TeamState a, b;
         for (int i = 0; i < gm.agents; ++i) {
@@ -245,7 +246,7 @@ int main(int argc, char** argv) {
         else if (arg == "--mirror") config.mirror = true;
         else {
             std::cout << "usage: arena [--matches N] [--seed S] [--budget-ms M] [--verbose] "
-                         "[--only N] [--mirror]\n";
+                         "[--only N] [--mirror] [--fuel-lambda X]\n";
             return 1;
         }
     }

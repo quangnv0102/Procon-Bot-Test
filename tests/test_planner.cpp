@@ -474,12 +474,299 @@ static void testHarvestTourFillsBudget() {
     m.startDay();
 
     auto plan = hexplanner::planTeamDay(m, 0);
-    expect(plan.plannedPieces >= 8, 
-           "harvest-tour: phai nhat duoc >= 8 phan (lap day ngan sach), got " + 
+    expect(plan.plannedPieces >= 8,
+           "harvest-tour: phai nhat duoc >= 8 phan (lap day ngan sach), got " +
            std::to_string(plan.plannedPieces));
 }
 
+// Test 15: LNS (thao-lap ngau nhien, lap toi khi het gio) phai KHAI THAC duoc
+// ngan sach du nhieu hon - map lon (8 xe, 26 diem, giong quy mo tran that)
+// khien beam+pass (so vong bi chan cung theo so xe) hoi tu som; ngan sach lon
+// hon phai cho phep LNS lap nhieu vong hon va thu duoc NHIEU phan hon ro ret.
+static void testLnsExploitsExtraBudget() {
+    Match m = makeMatch(32, 32, {200}, 100);
+    std::vector<Destination> dests;
+    std::mt19937 rng(777);
+    std::uniform_int_distribution<int> coord(0, 31);
+    std::uniform_int_distribution<int> stockD(1, 4);
+    for (int i = 0; i < 26; ++i)
+        dests.push_back({Offset{coord(rng), coord(rng)}, i % 8, stockD(rng)});
+    m.destinations = dests;
+    TeamState team;
+    for (int i = 0; i < 8; ++i)
+        team.agents.push_back({i, VehicleType::Patrol, Offset{coord(rng), coord(rng)}, 100});
+    m.teams = {team};
+    m.startDay();
+
+    hexplanner::PlannerOptions smallOpts;
+    smallOpts.timeBudgetMs = 30;
+    smallOpts.lnsSeed = 777;
+    auto smallPlan = hexplanner::planTeamDay(m, 0, smallOpts);
+
+    hexplanner::PlannerOptions bigOpts;
+    bigOpts.timeBudgetMs = 300;
+    bigOpts.lnsSeed = 777;
+    auto bigPlan = hexplanner::planTeamDay(m, 0, bigOpts);
+
+    expect(bigPlan.valid, "LNS: ke hoach ngan sach lon van hop le");
+    expect(bigPlan.plannedPieces > smallPlan.plannedPieces,
+           "LNS: ngan sach lon (300ms) phai nhat duoc NHIEU HON ro ret ngan sach nho "
+           "(30ms) nho lap them nhieu vong thao-lap, got big=" +
+               std::to_string(bigPlan.plannedPieces) +
+               " small=" + std::to_string(smallPlan.plannedPieces));
+}
+
+// Test 16 (Fix 0, BTC 2026-07-28): beamScore() TRUOC DAY mu hoan toan voi
+// fuelFloor - chi finalizeNode/routeScore (ap dung cho ung vien DA SONG SOT
+// qua cat tia tang trung gian) moi xet san nhien lieu. Mot nhanh giu du xang
+// vi vay co the bi loai o do sau vai buoc vi thua diem tho (pieces/fuel)
+// truoc khi kip duoc danh gia day du. Test truc tiep ham da sua.
+static void testBeamScoreRespectsFuelFloor() {
+    using hexplanner::detail::BeamNode;
+    BeamNode greedy;
+    greedy.pieces = 5;
+    greedy.fuel = 10;  // duoi san
+    BeamNode conservative;
+    conservative.pieces = 3;
+    conservative.fuel = 50;  // tren san
+
+    const int floor = 40;
+    expect(conservative.beamScore(floor) > greedy.beamScore(floor),
+           "beamScore: node giu du xang (fuel>=floor) phai duoc uu tien HON node nhieu "
+           "pieces hon nhung duoi san, khi fuelFloor>0 (protectFuture dang bat)");
+    // floor=0 (protectFuture=false): thu tu van theo pieces nhu truoc - KHONG doi hanh vi cu.
+    expect(greedy.beamScore(0) > conservative.beamScore(0),
+           "beamScore: khi fuelFloor=0 thu tu van phai theo pieces nhu truoc, khong doi hanh vi");
+}
+
+// Test 17 (Fix 1, BTC 2026-07-28): san nhien lieu phai la ham LIEN TUC theo ti
+// le fuelCap/remainingSteps (khong con la bac thang co dinh fuelCap*2/5), tu
+// noi long dan khi remainingSteps giam (con it ngay hon), va = 0 dung tai
+// protectFuture=false. So khop bang tay voi dung kich ban that m-0638
+// (fuelCap=100, 4 ngay x 100 buoc).
+static void testGraduatedFuelFloorContinuous() {
+    using hexplanner::detail::graduatedFuelFloor;
+    int floorDay0 = graduatedFuelFloor(100, 400, true);  // ngay 0: con ca 400 buoc
+    expect(floorDay0 == 58,
+           "graduated floor: fuelCap=100 remainingSteps=400 phai la 58, got " +
+               std::to_string(floorDay0));
+    int floorDay1 = graduatedFuelFloor(100, 300, true);  // ngay 1: con 300 buoc
+    expect(floorDay1 == 44,
+           "graduated floor: remainingSteps=300 phai la 44, got " + std::to_string(floorDay1));
+    expect(floorDay1 < floorDay0,
+           "graduated floor: san phai TU NOI LONG khi remainingSteps giam dan qua cac ngay");
+    int floorDay2 = graduatedFuelFloor(100, 200, true);  // ngay 2: con 200 buoc
+    expect(floorDay2 == 16,
+           "graduated floor: remainingSteps=200 phai la 16, got " + std::to_string(floorDay2));
+    expect(floorDay2 < floorDay1, "graduated floor: tiep tuc noi long ve cuoi tran");
+    expect(graduatedFuelFloor(100, 100, false) == 0,
+           "graduated floor: protectFuture=false (qua nguong 3/5) -> san phai = 0");
+}
+
+// Test 21 (BTC 2026-07-28): BUG THAT tim bang so hoc tren log tran m-0682 —
+// dieu kien protectFuture CU so `fuelCap` (HANG SO, khong bao gio giam) voi
+// `remainingSteps` (CO LAI moi ngay), nen co che giu nhien lieu tu TAT DAN ve
+// cuoi tran, nguoc hoan toan voi thuc te. Voi fuelCap=200, 4 ngay x 100 buoc:
+// ngay 0 BAT nhung ngay 1 va 2 TAT -> dung 2 ngay doi dot sach xang, 2 xe bi
+// liet ngay cuoi (chi di duoc 14/100 va 56/100 buoc) va thua tran.
+// Sua: so NHIEN LIEU HIEN CO cua CHINH XE DO, nen dieu kien chi co the chat
+// dan len khi xe can xang — dung chieu.
+static void testProtectFutureUsesCurrentFuelNotCapacity() {
+    auto oldRule = [](int fuelCap, long long remainingSteps) {
+        return static_cast<long long>(fuelCap) * 5 < remainingSteps * 3;
+    };
+    auto newRule = [](int agentFuel, long long remainingSteps) {
+        return static_cast<long long>(agentFuel) * 5 < remainingSteps * 3;
+    };
+    // Kich ban that m-0682: fuelCap=200; nhien lieu THAT dau moi ngay lay tu log.
+    expect(oldRule(200, 400) && newRule(200, 400),
+           "protectFuture ngay 0 (fuel=200, con 400 buoc): ca hai luat deu BAT");
+    // Ngay 1: luat CU tat (bug), luat MOI van bat vi xe chi con 121-174 xang.
+    expect(!oldRule(200, 300), "protectFuture ngay 1: luat CU (theo fuelCap) TAT — day la bug");
+    expect(newRule(121, 300),
+           "protectFuture ngay 1: luat MOI (xe con 121 xang / 300 buoc) phai BAT");
+    // Ngay 2: luat CU van tat, luat MOI bat cho xe ngheo (52) va tat cho xe giau (128).
+    expect(!oldRule(200, 200), "protectFuture ngay 2: luat CU van TAT — bug");
+    expect(newRule(52, 200), "protectFuture ngay 2: xe con 52 xang phai BAT (sap can)");
+    expect(!newRule(128, 200),
+           "protectFuture ngay 2: xe con 128 xang KHONG can giu (phan biet dung TUNG XE)");
+}
+
+// Test 18 (BTC 2026-07-28): tran nhien lieu CHINH XAC theo
+// maxSteps*kMaxFuelPerStep phai chan khong gian trang thai Dijkstra, KHONG
+// phinh theo fuelCapacity cau hinh tho (mo phong mot muc nhien lieu 1000x
+// lon hon quy mo da kiem chung). Ket qua PHAI GIONG HET (tran chinh xac,
+// khong xap xi) va thoi gian KHONG DUOC CHAM HON DANG KE.
+static void testFuelBudgetCapBoundsRuntime() {
+    std::vector<Destination> dests = {
+        {Offset{2, 0}, 0, 1}, {Offset{4, 0}, 1, 1}, {Offset{0, 3}, 2, 1}};
+    hexplanner::PlannerOptions opts;
+    opts.lnsSeed = 123;
+    opts.timeBudgetMs = 50;
+
+    auto planWithFuelCap = [&](int fuelCap) {
+        Match m = makeMatch(6, 6, {20}, fuelCap);
+        m.destinations = dests;
+        TeamState team;
+        team.agents = {{0, VehicleType::Patrol, Offset{0, 0}, fuelCap}};
+        m.teams = {team};
+        m.startDay();
+        auto t0 = std::chrono::steady_clock::now();
+        auto result = hexplanner::planTeamDay(m, 0, opts);
+        auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+        return std::pair{result, elapsedMs};
+    };
+
+    auto [planSmall, msSmall] = planWithFuelCap(100);
+    auto [planHuge, msHuge] = planWithFuelCap(100000);
+    expect(planSmall.valid && planHuge.valid, "fuel budget cap: ca hai ke hoach phai hop le");
+    expect(planSmall.plannedPieces == planHuge.plannedPieces,
+           "fuel budget cap: fuelCap=100 va fuelCap=100000 phai cho CUNG so phan (tran CHINH "
+           "XAC theo maxSteps*kMaxFuelPerStep, khong phu thuoc do lon fuelCap tho), got small=" +
+               std::to_string(planSmall.plannedPieces) +
+               " huge=" + std::to_string(planHuge.plannedPieces));
+    expect(msHuge < msSmall * 5 + 200,
+           "fuel budget cap: fuelCap=100000 khong duoc CHAM HON DANG KE so voi fuelCap=100 "
+           "(khong gian trang thai phai bi chan boi ngan sach buoc, khong phinh theo fuelCap), "
+           "got small=" + std::to_string(msSmall) + "ms huge=" + std::to_string(msHuge) + "ms");
+}
+
+// Test 19 (BTC 2026-07-28): deriveOptions() phai tra ve DUNG cac hang so mac
+// dinh cu (96/3/24/3) tai dung quy mo da kiem chung qua nhieu tran that
+// (cells~1024, fuelCap~100, 8 xe tuan tra) - khong doi hanh vi da kiem chung;
+// va phai tu CO GIAN (rong hon/hep hon) cho cau hinh khac quy mo do.
+static void testDeriveOptionsMatchesReferenceScale() {
+    Grid grid;
+    grid.width = 32;
+    grid.height = 32;
+    grid.cells.assign(1024, CellType{Terrain::Plains, {}});
+    std::vector<int> stepsPerDay(10, 100);
+
+    auto opts = hexplanner::deriveOptions(grid, stepsPerDay, 100, 8);
+    expect(opts.beamWidth == 96,
+           "deriveOptions: dung quy mo da kiem chung phai tra ve beamWidth=96 (mac dinh cu), "
+           "got " + std::to_string(opts.beamWidth));
+    expect(opts.pathBranch == 3,
+           "deriveOptions: dung quy mo da kiem chung phai tra ve pathBranch=3, got " +
+               std::to_string(opts.pathBranch));
+    expect(opts.poolCap == 24,
+           "deriveOptions: dung quy mo da kiem chung phai tra ve poolCap=24, got " +
+               std::to_string(opts.poolCap));
+    expect(opts.ruinMax == 3,
+           "deriveOptions: 8 xe tuan tra phai tra ve ruinMax=3 (bang hang so cu), got " +
+               std::to_string(opts.ruinMax));
+
+    auto optsBig = hexplanner::deriveOptions(grid, stepsPerDay, 100000, 8);
+    expect(optsBig.beamWidth < opts.beamWidth,
+           "deriveOptions: fuelCap lon hon nhieu han quy mo da kiem chung phai tu THU HEP "
+           "beamWidth de khong vuot ngan sach thoi gian");
+
+    Grid tinyGrid;
+    tinyGrid.width = 8;
+    tinyGrid.height = 8;
+    tinyGrid.cells.assign(64, CellType{Terrain::Plains, {}});
+    auto optsTiny = hexplanner::deriveOptions(tinyGrid, stepsPerDay, 20, 8);
+    expect(optsTiny.beamWidth > opts.beamWidth,
+           "deriveOptions: ban do/fuelCap nho hon nhieu quy mo da kiem chung phai duoc RO "
+           "RONG hon de tan dung ngan sach du");
+}
+
+// Test 20 (BTC 2026-07-28): chooseAssignment truoc day chi thu co dinh {1,2}
+// xe tiep lieu bat ke so xe trong doi - doi dong xe hon (chua biet truoc)
+// khong bao gio duoc xet nhieu xe tiep lieu hon 2. Chi kiem tra KHONG CRASH,
+// tra ve dung so luong, va khong bien toan bo doi thanh tiep lieu.
+static void testChooseAssignmentScalesToLargerTeams() {
+    Grid grid;
+    grid.width = 10;
+    grid.height = 10;
+    grid.cells.assign(100, CellType{Terrain::Plains, {}});
+    std::vector<Destination> dests;
+    for (int i = 0; i < 10; ++i) dests.push_back({Offset{i, 0}, i % 3, 2});
+    std::vector<Offset> starts;
+    for (int i = 0; i < 21; ++i) starts.push_back(Offset{0, i % 10});
+    std::vector<int> stepsPerDay(3, 30);
+
+    auto kinds = hexplanner::chooseAssignment(grid, dests, starts, stepsPerDay, 50, 30, 1, 1000, 2000);
+    expect(kinds.size() == 21, "chooseAssignment: doi 21 xe phai tra ve dung 21 phan tu");
+    int refuels = 0;
+    for (auto k : kinds) refuels += k == VehicleType::Refuel ? 1 : 0;
+    expect(refuels < 21, "chooseAssignment: khong duoc bien TOAN BO doi thanh xe tiep lieu");
+}
+
+// Test 21 (BTC 2026-07-29): buoc "vet cuoi ngay" (muc 2e trong planTeamDay).
+// Do that tren fixture m-0725 (dung tu tran that): sau khi chay XONG beam +
+// gat day + cuong buc + B&B + dan quan + LNS, van con 23 luot (xe,ngay) dung
+// doi hang chuc toi hang TRAM buoc, thua mu nhien lieu, trong khi co quan CON
+// KHO ma chinh xe do CHUA ghe chi cach 16-44 buoc (doi chieu: 0 luot that su
+// khong toi noi). Buoc vet dung lai replayPrefix + rolloutNode de nhat not
+// phan mien phi do.
+//
+// Test nay dung NGAN SACH THOI GIAN RAT NHO de ep beam/LNS phai bo cuoc som —
+// dung kich ban ma buoc vet phat huy tac dung. Khong co buoc vet thi xe chi
+// thu duoc rat it; co buoc vet thi phai gom duoc gan het cac diem trong tam.
+static void testEndOfDayTopUpHarvestsReachableSpots() {
+    Match m = makeMatch(12, 1, {60}, 60);
+    // 5 diem thang hang, moi diem cach nhau 1 o dong bang (2 buoc/1 xang).
+    m.destinations = {{Offset{1, 0}, 1, 1}, {Offset{2, 0}, 2, 1}, {Offset{3, 0}, 3, 1},
+                      {Offset{4, 0}, 4, 1}, {Offset{5, 0}, 5, 1}};
+    TeamState team;
+    team.agents = {{0, VehicleType::Patrol, Offset{0, 0}, 60}};
+    m.teams = {team};
+    m.startDay();
+
+    hexplanner::PlannerOptions opts;
+    opts.timeBudgetMs = 5;  // rat nho: beam/LNS gan nhu khong kip lam gi
+    opts.lnsSeed = 4242;
+    auto plan = hexplanner::planTeamDay(m, 0, opts);
+    expect(plan.valid, "top-up: ke hoach phai hop le");
+    // Di het 5 diem ton 5*2=10 buoc va 5 xang — thua thai trong 60/60.
+    expect(plan.plannedPieces >= 4,
+           "top-up: voi ngan sach thoi gian rat nho, buoc vet cuoi ngay van phai gom duoc "
+           ">=4/5 diem nam ngay trong tam (khong co no thi xe dung som), got " +
+               std::to_string(plan.plannedPieces));
+    runPlannedDay(m, 0, plan);
+    expect(m.teams[0].totalPortionsCollected >= 4,
+           "top-up: simulator xac nhan thu duoc >=4 phan, got " +
+               std::to_string(m.teams[0].totalPortionsCollected));
+}
+
+// Test 22 (BTC 2026-08-04): khi ke hoach khong qua validatePlan, chi duoc vo
+// hieu hoa DUNG XE HONG, khong duoc bat CA DOI dung yen.
+// Bug that lam mat mot tran (m-1485): dung MOT ngay bi "not enough fuel", cach
+// xu ly cu cho toan doi dung yen -> 0 phan ca ngay -> mat ~45 phan va ~4 diem
+// tieu chi #2 -> tut xuong hang BET du tong phan van hang 3.
+// validatePlan xet TUNG agent doc lap, nen thay lo trinh hong bang "dung yen"
+// la du; cac xe con lai phai giu nguyen ke hoach.
+static void testPartialFallbackKeepsValidAgents() {
+    Match m = makeMatch(6, 1, {20}, 20);
+    m.destinations = {{Offset{2, 0}, 1, 1}, {Offset{4, 0}, 2, 1}};
+    TeamState team;
+    team.agents = {{0, VehicleType::Patrol, Offset{0, 0}, 20},
+                   {1, VehicleType::Patrol, Offset{5, 0}, 20}};
+    m.teams = {team};
+    m.startDay();
+    auto plan = hexplanner::planTeamDay(m, 0);
+    expect(plan.valid, "partial-fallback: ke hoach binh thuong phai hop le");
+
+    // Dung chinh validatePlan de kiem: mot ke hoach hop le cho xe 0 va mot ke
+    // hoach HONG cho xe 1 (di vao o khong ke) thi xe 0 VAN phai hop le rieng.
+    std::vector<std::vector<Action>> mixed(2);
+    mixed[0] = plan.actions[0];
+    mixed[1] = {{ActionType::Move, Offset{0, 0}, 0}};  // (5,0) -> (0,0): khong ke
+    expect(!hexplanner::validatePlan(m, 0, mixed, {}),
+           "partial-fallback: ke hoach tron ca hai phai bi tu choi");
+
+    std::vector<std::vector<Action>> soloGood(2);
+    soloGood[0] = plan.actions[0];
+    expect(hexplanner::validatePlan(m, 0, soloGood, {}),
+           "partial-fallback: rieng xe 0 phai VAN hop le — day la co so de cuu tung xe "
+           "thay vi bat ca doi dung yen");
+}
+
 int main() {
+    testPartialFallbackKeepsValidAgents();
     testMultiStopRoute();
     testNewBrandBeatsMorePieces();
     testRefuelViaHub();
@@ -494,6 +781,14 @@ int main() {
     testDayLeaderRotationCycles();
     testTinyBudgetDoesNotStarveAllButOneAgent();
     testHarvestTourFillsBudget();
+    testLnsExploitsExtraBudget();
+    testBeamScoreRespectsFuelFloor();
+    testGraduatedFuelFloorContinuous();
+    testFuelBudgetCapBoundsRuntime();
+    testDeriveOptionsMatchesReferenceScale();
+    testChooseAssignmentScalesToLargerTeams();
+    testProtectFutureUsesCurrentFuelNotCapacity();
+    testEndOfDayTopUpHarvestsReachableSpots();
 
     if (failures == 0) {
         std::cout << "ALL TESTS PASSED\n";

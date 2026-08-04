@@ -133,6 +133,7 @@ struct DayState {
     int day = 0;
     std::vector<AgentState> agents;                 // đội mình, đúng thứ tự setup
     std::vector<std::pair<int, int>> traffics;      // (pos, status 0/1/2)
+    std::vector<int> otherAgentCells;  // vị trí HIỆN TẠI mọi tác nhân đội khác (mục 4: lưu lượng tính theo TẤT CẢ các đội)
 };
 
 inline std::optional<DayState> parseDayState(const json::Value& v, std::string* error = nullptr) {
@@ -151,6 +152,9 @@ inline std::optional<DayState> parseDayState(const json::Value& v, std::string* 
     for (const auto& t : v["traffics"].asArray())
         s.traffics.push_back({static_cast<int>(t["pos"].asInt()),
                               static_cast<int>(t["status"].asInt())});
+    for (const auto& team : v["others"].asArray())
+        for (const auto& a : team["agents"].asArray())
+            s.otherAgentCells.push_back(static_cast<int>(a["pos"].asInt()));
     return s;
 }
 
@@ -183,7 +187,7 @@ inline std::optional<std::vector<int>> encodeAgentPlan(
         auto dir = directionBetween(cell, target, grid.width, grid.height);
         if (!dir) return std::nullopt;
         out.push_back(*dir);
-        used += hexpath::moveCostOf(grid.cells[target]).steps; // Server evaluates cost using the TARGET cell!
+        used += hexpath::moveCostOf(grid.cells[cell]).steps;  // Chi phí theo ô NGUỒN
         cell = target;
     }
     if (used > stepsToday) return std::nullopt;
@@ -282,10 +286,23 @@ inline void applyDayState(hexsim::Match& m, const DayState& state) {
     for (size_t i = 0; i < team.agents.size() && i < state.agents.size(); ++i) {
         team.agents[i].pos = hex::indexToOffset(state.agents[i].pos, m.grid.width);
         team.agents[i].fuel = state.agents[i].fuel;
+        // LOẠI XE cũng phải tin server, không phải tin đội hình MÌNH ĐÃ NỘP.
+        // Bug thật, mất trắng một trận (BTC, 2026-08-04, m-1482): đội hình nộp
+        // muộn bị server trả `E_STALE_DAY: trận đã bắt đầu`, `valid:false`, và
+        // server dùng mặc định TOÀN XE TUẦN TRA. Bot không hề kiểm tra kết quả
+        // đó nên vẫn đinh ninh có 1 xe tiếp liệu, rồi lập lộ trình dựa vào
+        // việc được nạp tại hub — trong khi trên server KHÔNG CÓ xe tiếp liệu
+        // nào. Hậu quả: xe cạn xăng giữa ngày, server từ chối kế hoạch 9/10
+        // ngày với E_NO_FUEL, chỉ được 68 phần (so với 400 khi bình thường).
+        // Đồng bộ ở đây phủ MỌI nguyên nhân gây lệch (nộp muộn, bị từ chối vì
+        // lý do khác, BTC đổi luật...) chứ không riêng một trường hợp.
+        team.agents[i].type = state.agents[i].kind == 1 ? hexsim::VehicleType::Refuel
+                                                        : hexsim::VehicleType::Patrol;
         // Server báo fuel vượt fuelLimits của setup -> tin server, nới trần để
         // Dijkstra (đánh index theo mức nhiên liệu) không tràn.
         m.fuelCapacity = std::max(m.fuelCapacity, state.agents[i].fuel);
     }
+    m.otherAgentCells = state.otherAgentCells;
     for (auto& cell : m.grid.cells)
         if (cell.terrain == hexpath::Terrain::Road) cell.roadState = hexpath::RoadState::Clear;
     for (auto [pos, status] : state.traffics) {

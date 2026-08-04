@@ -10,8 +10,13 @@
 //   --base-url URL        máy chủ, ví dụ https://procon.example.vn
 //   --token TOKEN         token của đội
 //   --api-prefix P        mặc định /api/v1/matches — đổi nếu tài liệu API khác
-//   --budget-ms N         ngân sách lập kế hoạch mỗi ngày (mặc định 1500)
-//   --assign-budget-ms N  ngân sách mô phỏng chọn loại agent (mỗi ngày, mặc định 150)
+//   --budget-ms N         trần TRÊN cho ngân sách lập kế hoạch mỗi ngày (mặc định
+//                         30000 — chỉ là chốt an toàn, thực tế luôn dùng gần hết
+//                         thời gian còn lại thật tới endsAt, tự co giãn theo
+//                         daySeconds bất kỳ BTC đặt)
+//   --assign-budget-ms N  ngân sách mô phỏng chọn loại agent (mỗi ngày mô phỏng,
+//                         mặc định 500 — chạy 1 lần trước trận, không tốn ngân
+//                         sách thi đấu thật)
 //   --refuel-count N      ép số xe tiếp liệu; -1 = tự chọn bằng mô phỏng (mặc định)
 //   --poll-ms N           chu kỳ poll, tối thiểu 200 theo thể lệ (mặc định 250)
 //   --log FILE            ghi log JSONL
@@ -20,6 +25,7 @@
 // -> mỗi ngày: nhận state, lập kế hoạch, nộp trong thời gian phản hồi; câu trả
 // lời hợp lệ cuối cùng được áp dụng; bị từ chối thì nộp phương án đứng-yên (an
 // toàn tuyệt đối) để không mất quyền hợp lệ cả ngày.
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
@@ -50,15 +56,19 @@ struct Config {
     std::string token;
     std::string apiPrefix = "/api/v1/matches";
     std::string logFile;
-    // Trần TRÊN cho ngân sách lập kế hoạch mỗi ngày — chỉ có tác dụng khi
-    // daySeconds đủ rộng; ngày ngắn vẫn tự co theo `leftMs` (xem vòng lặp
-    // ngày trong runLive: budget = min(config.budgetMs, leftMs)). Bug thật
-    // tìm thấy ở trận m-0319/m-0320 (BTC, 2026-07-24, daySeconds=5000ms):
-    // response_ms đo được tối đa chỉ 1434/5000ms — bot tự bỏ phí ~70% thời
-    // gian được phép mỗi ngày vì trần cũ (1500) thấp hơn nhiều so với thời
-    // gian thực có (~4600ms sau khi trừ đệm 350ms). Nâng lên 4000 để tận
-    // dụng gần hết cửa sổ 5000ms thực tế mà vẫn còn dư khoảng cách an toàn.
-    int budgetMs = 4000;
+    // Trần TRÊN cho ngân sách lập kế hoạch mỗi ngày — chỉ là chốt chặn an toàn
+    // (đề phòng server gửi endsAt bất thường), KHÔNG phải mốc mục tiêu. Ngân
+    // sách THẬT SỰ dùng luôn là `leftMs` (xem vòng lặp ngày trong runLive:
+    // budget = min(config.budgetMs, leftMs)), tính từ endsAt thật của server
+    // trừ đệm 350ms — nên tự co giãn đúng theo daySeconds bất kỳ (5s/10s/15s/
+    // ...) BTC đặt cho từng trận, không cần biết trước. Bug thật tìm thấy ở
+    // trận m-0319/m-0320 (BTC, 2026-07-24, daySeconds=5000ms): trần CŨ (1500,
+    // rồi 4000) thấp hơn nhiều so với thời gian thực có, bot tự bỏ phí phần
+    // lớn ngân sách được phép mỗi ngày. Đặt trần cao (30s) để leftMs — không
+    // phải trần — luôn là yếu tố quyết định với mọi daySeconds thực tế; có
+    // trần chỉ để không bao giờ vượt quá xa mức "an toàn tuyệt đối" nào đó dù
+    // server có cho daySeconds cực lớn.
+    int budgetMs = 30000;
     // Quyết định số xe tiếp liệu chạy planTeamDay đầy đủ (beam+B&B+dàn quân)
     // MƯỜI LẦN nội bộ (một cho mỗi ngày mô phỏng) ở mỗi phương án số xe tiếp
     // liệu -> ngân sách thấp làm nó bị "đói" giống hệt ngày 0 thật (cache
@@ -153,7 +163,13 @@ private:
 
         std::string url = config_.baseUrl + config_.apiPrefix + "/" + config_.matchId + path;
         std::ostringstream cmd;
-        cmd << "curl -sS --max-time 8 -X " << method << " -H \"Accept: application/json\""
+        // --max-time 3 (trước là 8): một lượt gọi treo 8 giây DÀI HƠN CẢ MỘT
+        // NGÀY THI ĐẤU (daySeconds thường 5s), nên đủ sức làm lỡ trọn một ngày
+        // — đúng thứ đã xảy ra ở trận m-1191 (xem chú thích ở vòng lặp ngày).
+        // Thà để một lượt gọi hỏng nhanh rồi thử lại còn hơn kẹt mất cả ngày;
+        // đo thật trên máy này một lượt gọi bình thường chỉ ~113-137ms nên 3s
+        // vẫn rất rộng rãi.
+        cmd << "curl -sS --max-time 3 -X " << method << " -H \"Accept: application/json\""
             << " -H \"Authorization: Bearer " << config_.token << "\"";
         if (body) {
             std::ofstream out(bodyPath_, std::ios::trunc);
@@ -245,9 +261,63 @@ struct Bot {
                             r < static_cast<int>(setup.starts.size()) - 1; ++r)
                 kinds[central[r].second] = hexsim::VehicleType::Refuel;
         } else {
+            // NGÂN SÁCH MÔ PHỎNG THỬ = ĐÚNG BẰNG NGÂN SÁCH NGÀY THẬT (trong
+            // giới hạn cửa sổ trước trận). Bug thật, đo trên 4 bản đồ THẬT
+            // (BTC, 2026-07-29/30, bằng tools/selfplay_setup.exe):
+            //
+            //   ngân sách mô phỏng |  1 xe tiếp liệu | 2 xe tiếp liệu | chọn
+            //          500ms       |       167       |      205       |  2 SAI
+            //         1000ms       |       216       |      289       |  2 SAI
+            //         2000ms       |       341       |      347       |  2 SAI
+            //         3000ms       |       359       |      348       |  1 đúng
+            //   4500ms (thật)      |       375       |      358       |  1 đúng
+            //
+            // Mô phỏng RẺ cho kết quả NGƯỢC HẲN trận thật: khi thời gian eo
+            // hẹp, phương án nhiều xe tuần tra hơn bị chia thời gian mỏng hơn
+            // nên bị chấm thấp OAN. Hậu quả rất đắt vì luật "mỗi xe chỉ lấy 1
+            // phần/quán/ngày" khiến mỗi xe tiếp liệu HẠ TRẦN ĐIỂM của đội đi
+            // min(kho, số xe tuần tra): ở m-1398 chọn 2 thay vì 1 làm trần
+            // tụt 380 -> 360 và mất 17 phần — đủ để thua đội nhất (371).
+            // Đo lại 4/4 bản đồ thật: 1 xe tiếp liệu đều thắng cả 0 lẫn 2.
+            //
+            // Server CHỜ ta nộp đội hình rồi mới bắt đầu (đo thật: state ngày
+            // 0 tới chỉ 0,6s sau khi nộp), và cho tối đa 5 phút. Trước đây ta
+            // chỉ dùng 66-69s trong đó — phí hơn 3 phút. Nay chia đều một
+            // ngân sách tổng an toàn cho số lượt mô phỏng tối đa, và KHÔNG
+            // BAO GIỜ vượt ngân sách ngày thật (mô phỏng kỹ hơn trận thật thì
+            // vô nghĩa).
+            // ĐÃ THỬ VÀ HOÀN TÁC (BTC, 2026-08-04, trận thật m-1482): cho mô
+            // phỏng chạy ở ngân sách ngày THẬT (3600ms) để xếp hạng đúng —
+            // đúng về lý thuyết nhưng THẢM HOẠ trong trận thật. Hai lý do:
+            //   (a) Ước lượng 5 lượt mô phỏng là SAI: nhánh chạy lại phân xử
+            //       trong acceptRefuelCandidate lặp thêm cho TỪNG phương án,
+            //       nên thực tế mất 227 GIÂY -> trận bắt đầu mà bot chưa nộp
+            //       xong đội hình -> MẤT TRẮNG NGÀY 0.
+            //   (b) Hệ quả dây chuyền: đội hình nộp muộn bị server trả
+            //       `E_STALE_DAY: trận đã bắt đầu`, `valid:false` -> server
+            //       dùng mặc định TOÀN XE TUẦN TRA, nhưng bot vẫn tưởng mình
+            //       có xe tiếp liệu nên lập lộ trình dựa vào hub KHÔNG TỒN
+            //       TẠI -> cạn xăng -> server từ chối kế hoạch 9/10 ngày với
+            //       E_NO_FUEL, chỉ được 68 phần. (Phần lệch mô hình này đã
+            //       được sửa riêng: applyDayState nay đồng bộ cả LOẠI XE từ
+            //       server — xem chú thích ở đó.)
+            // Giữ công thức cũ: đo thật cho kết quả tốt nhất từng có
+            // (m-1483: 400 phần = ĐÚNG 100% trần của 6 xe tuần tra, 80/80
+            // loại, 0 lần bị từ chối).
+            //
+            // CẢNH BÁO cho ai muốn nới lại: thể lệ KHÔNG ghi mốc thời gian
+            // nào cho khâu trước trận. Số liệu thật đã biết: 16s và 66-69s
+            // thì an toàn, 227s thì MẤT NGÀY 0. Ngưỡng thật nằm đâu đó ở giữa
+            // và CHƯA AI ĐO. Đừng nới nếu chưa đo.
+            hexplanner::PlannerOptions refOpts = hexplanner::deriveOptions(
+                setup.grid, setup.daySteps, setup.fuelLimit,
+                static_cast<int>(setup.starts.size()));
+            int scaledAssignBudget = static_cast<int>(std::clamp(
+                config.assignBudgetMs * (96.0 / std::max(1, refOpts.beamWidth)), 200.0, 2000.0));
             kinds = hexplanner::chooseAssignment(setup.grid, setup.destinations, setup.starts,
                                                  setup.daySteps, setup.fuelLimit,
-                                                 config.assignBudgetMs);
+                                                 scaledAssignBudget, setup.players,
+                                                 setup.busyThreshold, setup.jammedThreshold);
         }
         mirror = hexwire::buildMirror(setup, kinds);
 
@@ -271,11 +341,27 @@ struct Bot {
         while (mirror.currentDay < state.day) mirror.startDay();
         hexwire::applyDayState(mirror, state);
 
-        // Cải thiện thời gian phản hồi để thắng tiêu chí phụ
-        int budgetMsLimit = 4000; // Tăng budget để ăn nhiều Udon nhất có thể (hy sinh response_ms)
-        hexplanner::PlannerOptions opts;
-        opts.timeBudgetMs = std::min(budgetMs, budgetMsLimit);
-        opts.beamWidth = 128; // Tăng beamWidth để rà quét không gian rộng hơn
+        // KHÔNG áp thêm trần cứng ở đây — `budgetMs` truyền vào đã là ngân
+        // sách CHÍNH XÁC còn lại tới endsAt thật (xem runLive), tự co giãn
+        // theo daySeconds bất kỳ. Từng có trần phụ 4000ms ở đây "để thắng
+        // tiêu chí phụ (response time)" — nhưng response time chỉ là tiêu chí
+        // #4 (chỉ xét khi #1/#2/#3 hoà tuyệt đối), trong khi tổng số phần
+        // (#3) mới là thứ quyết định thắng thua thật (xem mọi trận log: #1/#2
+        // luôn hoà, #3 luôn khác nhau) — trần phụ đó âm thầm xén mất phần lớn
+        // ngân sách mỗi khi daySeconds > ~4.3s, đổi một lợi ích không đáng kể
+        // lấy một thiệt hại lớn. Bỏ hẳn, để đúng 1 nơi (runLive) quyết định
+        // ngân sách ngày.
+        // beamWidth/pathBranch/poolCap/ruinMax tự suy theo quy mô THẬT của
+        // trận (deriveOptions, BTC 2026-07-28) thay vì hardcode beamWidth=256
+        // áp dụng vô điều kiện cho mọi trận bất kể quy mô — bản đồ/nhiên liệu
+        // nhỏ hơn quy mô đã kiểm chứng thì được rà quét rộng hơn 256; lớn hơn
+        // thì tự thu hẹp để không vượt ngân sách thời gian.
+        int patrolCount = 0;
+        for (auto k : kinds)
+            if (k == hexsim::VehicleType::Patrol) ++patrolCount;
+        hexplanner::PlannerOptions opts = hexplanner::deriveOptions(
+            mirror.grid, mirror.stepsPerDay, mirror.fuelCapacity, patrolCount);
+        opts.timeBudgetMs = budgetMs;
         auto plan = hexplanner::planTeamDay(mirror, 0, opts);
 
         int stepsToday = mirror.stepsPerDay[mirror.currentDay];
@@ -357,6 +443,7 @@ int runLive(Config config, Logger& logger) {
     // 3. Vòng lặp ngày.
     std::vector<bool> submitted(bot.setup.daySteps.size(), false);
     int lastDay = static_cast<int>(bot.setup.daySteps.size()) - 1;
+    long long idleLoops = 0;
     while (true) {
         auto rs = http.get("/state");
         if (rs.status == 200 && rs.body.isObject()) {
@@ -364,26 +451,52 @@ int runLive(Config config, Logger& logger) {
             if (state && state->day >= 0 && state->day < static_cast<int>(submitted.size()) &&
                 !submitted[state->day]) {
                 logger.log("input_day_state", rs.body);
-                // Ngân sách: chừa lề trước hạn endsAt cho 1 lượt gọi POST /actions
-                // + mã hoá. Đo thật (curl.exe gọi thẳng server, 5 lần lặp lại):
-                // ~113-137ms/lượt gọi. Đệm 350ms = ~2.5x mức đo được, đủ dư cho
-                // biến động mạng mà không lãng phí ~350-400ms suy nghĩ mỗi ngày
-                // như đệm 700ms cũ (được đặt tay theo phỏng đoán, không phải đo
-                // thật — xem lịch sử ở conversation 2026-07-24).
-                long long leftMs = state->endsAt > 0 ? state->endsAt * 1000 - nowMs() - 350
+                // LỀ AN TOÀN 1200ms (trước là 500ms). Bug thật, thua một trận
+                // (BTC, 2026-08-04, m-1486): với lề 500ms, các bản nộp cải
+                // thiện về đích ở 4806-4959ms trên ngân sách 5000ms — tức chỉ
+                // còn 41-194ms lề. Hai ngày bị TRƯỢT QUA RANH GIỚI NGÀY: bản
+                // nộp rơi sang cửa sổ ngày KẾ TIẾP (log server ghi
+                // response_ms = 1 và 4, tức vừa sang ngày mới được 1-4ms), rồi
+                // bị kiểm với VỊ TRÍ XE CỦA NGÀY MỚI nên dĩ nhiên không kề ->
+                // E_NOT_ADJACENT. Hai ngày đó mất bản cải thiện, phải dùng bản
+                // nộp sớm (chỉ tính trong ~200ms) -> mất 9 điểm tiêu chí #2 và
+                // tụt xuống hạng bét dù TỔNG PHẦN vẫn hạng 3.
+                //
+                // Lề 500ms không đủ vì nó phải gánh: mã hoá payload + ghi file
+                // body + gọi curl (~113-137ms đo thật, nhưng có lúc lâu hơn) +
+                // CHÊNH LỆCH ĐỒNG HỒ giữa máy mình và server (endsAt là mốc
+                // giây của server, ta so bằng đồng hồ local — không có gì bảo
+                // đảm hai đồng hồ khớp nhau tới từng trăm mili-giây).
+                // Đổi 700ms lấy chắc chắn là rất hời: bot vốn đã đạt 98-100%
+                // trần điểm, thêm thời gian tìm kiếm gần như không tăng điểm,
+                // còn trượt một ngày thì mất cả bản kế hoạch tốt.
+                long long leftMs = state->endsAt > 0 ? state->endsAt * 1000 - nowMs() - 1200
                                                      : config.budgetMs;
                 int budget = static_cast<int>(
                     std::min<long long>(config.budgetMs, std::max<long long>(100, leftMs)));
-                auto [payload, plan] = bot.planDay(*state, budget);
-                logger.log("output_day_actions", payload);
-                auto pr = http.post("/actions", payload);
-                bool ok = pr.status >= 200 && pr.status < 300 && !looksRejected(pr.body);
-                logger.log(ok ? "action_accepted" : "action_rejected",
-                           json::Value(json::Object{{"status", json::Value(pr.status)},
-                                                    {"body", pr.body}}));
-                if (!ok) {
-                    // Thể lệ: được gửi lại trong thời hạn; câu hợp lệ cuối cùng
-                    // được áp dụng -> nộp phương án đứng yên chắc chắn hợp lệ.
+
+                // Nộp kiểu "anytime" (HEXUDON_BOT_SPEC.md §8.1; thể lệ mục 10:
+                // "câu trả lời hợp lệ CUỐI CÙNG được áp dụng"): nộp ngay một kế
+                // hoạch AN TOÀN với ngân sách nhỏ trước, để nếu quá trình sau
+                // đó bị treo/crash/mất mạng thì ngày này vẫn có gì đó đã nộp —
+                // không phải chờ tính xong hết mới nộp lần đầu tiên. Sau đó
+                // tính tiếp bằng phần ngân sách còn lại và nộp bản cải thiện —
+                // server tự lấy bản cuối, không cần huỷ bản đầu.
+                auto submitOnce = [&](const json::Value& payload) {
+                    logger.log("output_day_actions", payload);
+                    auto pr = http.post("/actions", payload);
+                    bool ok = pr.status >= 200 && pr.status < 300 && !looksRejected(pr.body);
+                    logger.log(ok ? "action_accepted" : "action_rejected",
+                               json::Value(json::Object{{"status", json::Value(pr.status)},
+                                                        {"body", pr.body}}));
+                    return ok;
+                };
+
+                int quickBudget = std::min(200, budget / 6);
+                auto quickStart = std::chrono::steady_clock::now();
+                auto [quickPayload, quickPlan] = bot.planDay(*state, std::max(20, quickBudget));
+                bool quickOk = submitOnce(quickPayload);
+                if (!quickOk) {
                     auto fallback = hexwire::allWaitPlan(
                         state->agents.size(), bot.setup.daySteps[state->day]);
                     auto fr = http.post("/actions", fallback);
@@ -391,15 +504,78 @@ int runLive(Config config, Logger& logger) {
                                json::Value(json::Object{{"status", json::Value(fr.status)},
                                                         {"body", fr.body}}));
                 }
+
+                auto quickElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now() - quickStart)
+                                          .count();
+                int realBudget = static_cast<int>(
+                    std::max<long long>(0, budget - quickElapsedMs));
+                hexplanner::DayPlan plan = quickPlan;
+                if (realBudget > 50) {
+                    auto [payload, finalPlan] = bot.planDay(*state, realBudget);
+                    // CHỐT CHẶN THỨ HAI: kiểm lại đồng hồ NGAY TRƯỚC KHI GỬI.
+                    // Nộp muộn còn TỆ HƠN không nộp: bản nộp trượt sang cửa sổ
+                    // ngày kế tiếp sẽ bị kiểm với vị trí xe của ngày mới rồi bị
+                    // từ chối (m-1486), trong khi bản nộp sớm đã nằm sẵn ở
+                    // server vẫn còn hiệu lực. Nếu không kịp thì giữ nguyên bản
+                    // sớm, đừng mạo hiểm.
+                    long long remainMs =
+                        state->endsAt > 0 ? state->endsAt * 1000 - nowMs() : 100000;
+                    if (remainMs < 400) {
+                        logger.log("skip_improved_submit",
+                                   json::Value(json::Object{
+                                       {"remain_ms", json::Value(remainMs)},
+                                       {"note", json::Value("khong du gio, giu ban nop som")}}));
+                        submitted[state->day] = true;
+                        bot.commitDay(plan);
+                        if (state->day >= lastDay) break;
+                        continue;
+                    }
+                    plan = finalPlan;
+                    bool ok = submitOnce(payload);
+                    if (!ok) {
+                        // Bản cải thiện bị từ chối nhưng bản AN TOÀN đã nộp
+                        // trước đó (quickOk) vẫn còn hiệu lực nếu nó hợp lệ —
+                        // chỉ cần đứng yên tuyệt đối khi CẢ HAI đều hỏng.
+                        if (!quickOk) {
+                            auto fallback = hexwire::allWaitPlan(
+                                state->agents.size(), bot.setup.daySteps[state->day]);
+                            auto fr = http.post("/actions", fallback);
+                            logger.log("fallback_result",
+                                       json::Value(json::Object{{"status", json::Value(fr.status)},
+                                                                {"body", fr.body}}));
+                        } else {
+                            plan = quickPlan;  // giữ lại bản đã nộp thành công để commitDay đúng
+                        }
+                    }
+                }
                 submitted[state->day] = true;
                 bot.commitDay(plan);
                 if (state->day >= lastDay) break;
             }
         }
-        auto rr = http.get("/result");
-        if (rr.status == 200 && rr.body.isObject() && rr.body.size() > 0) {
-            logger.log("match_result", rr.body);
-            return 0;
+        // KHÔNG gọi /result mỗi vòng lặp. Bug thật, mất trắng một ngày thi đấu
+        // (BTC, 2026-07-29, trận m-1191): mỗi vòng lặp gọi HAI lượt HTTP
+        // (/state rồi /result), mỗi lượt bị chặn tối thiểu pollMs=250ms và
+        // curl --max-time cho phép treo lâu. Một lượt gọi chậm bất thường đã
+        // khiến bot kẹt 6,7 GIÂY giữa lúc chốt ngày 2 và lúc nhận state ngày
+        // 3 — dài hơn cả một ngày thi đấu (5s) — nên cửa sổ ngày 3 mở ra rồi
+        // đóng lại lúc bot còn đang chờ. Kết quả: ngày đó không nộp được lệnh
+        // nào, cả đội đứng yên, chỉ được 1 phần thay vì 26, và mất 7 điểm
+        // tiêu chí #2 -> tụt từ hạng 1 xuống hạng 4 dù TỔNG SỐ PHẦN ngang
+        // đội mạnh nhất (241 so với 242).
+        //
+        // /result chỉ có ý nghĩa khi trận đã xong, nên chỉ hỏi khi đã nộp
+        // xong ngày cuối, cộng một nhịp thưa (mỗi 20 vòng) để vẫn phát hiện
+        // được trường hợp BTC kết thúc trận sớm. Giảm một nửa số lượt gọi
+        // mạng trong lúc đang thi đấu = giảm một nửa nguy cơ lỡ ngày.
+        ++idleLoops;
+        if (submitted[lastDay] || idleLoops % 20 == 0) {
+            auto rr = http.get("/result");
+            if (rr.status == 200 && rr.body.isObject() && rr.body.size() > 0) {
+                logger.log("match_result", rr.body);
+                return 0;
+            }
         }
     }
     // Trận xong: cố lấy kết quả thêm vài lần.
