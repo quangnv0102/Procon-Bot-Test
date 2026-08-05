@@ -386,7 +386,8 @@ struct Bot {
                        {"day", json::Value(mirror.currentDay)},
                        {"types_ever", json::Value(mirror.teams[0].distinctTypesEver.size())},
                        {"pieces", json::Value(mirror.teams[0].totalPortionsCollected)},
-                       {"planned_pieces", json::Value(plan.plannedPieces)}}));
+                       {"planned_pieces", json::Value(plan.plannedPieces)},
+                       {"note", json::Value(plan.note)}}));
     }
 };
 

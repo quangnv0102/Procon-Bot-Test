@@ -493,6 +493,49 @@ inline std::vector<int> reconstructCells(const StepField& field, int target) {
 
 // Dijkstra tối thiểu hoá NHIÊN LIỆU (không hub) — dùng để biết một xe tuần tra
 // với lượng xăng hiện tại có tự lực tới được ô nào.
+// Với MỖI ô: cần ít nhất bao nhiêu nhiên liệu để đi TỪ ô đó TỚI một hub bất
+// kỳ. Dùng làm "khoản dự trữ tối thiểu" thay cho sàn tích trữ cả trận —
+// xem chỗ gọi trong finalizeNode để biết vì sao.
+//
+// Chi phí đi được tính theo Ô NGUỒN (mục 4 thể lệ), nên bài toán KHÔNG đối
+// xứng: không thể chạy Dijkstra xuôi từ hub rồi lấy khoảng cách. Ở đây chạy
+// Dijkstra NGƯỢC nhiều nguồn: xuất phát từ mọi hub, khi nới cạnh sang ô kề u
+// thì cộng nhiên liệu của CHÍNH u (vì theo chiều xuôi, nước đi u -> v tốn
+// nhiên liệu của u). Kết quả dist[u] = xăng tối thiểu để từ u về tới hub.
+inline std::vector<int> minFuelToNearestHub(const hexsim::Match& match,
+                                            const std::vector<HubWindow>& hubs) {
+    const auto& g = match.grid;
+    const int n = g.width * g.height;
+    std::vector<int> dist(n, kInf);
+    using QItem = std::pair<int, int>;
+    std::priority_queue<QItem, std::vector<QItem>, std::greater<>> pq;
+    for (const auto& h : hubs) {
+        if (h.cell < 0 || h.cell >= n) continue;
+        if (!hexpath::moveCostOf(g.cells[h.cell]).passable) continue;
+        if (dist[h.cell] != 0) {
+            dist[h.cell] = 0;
+            pq.push({0, h.cell});
+        }
+    }
+    while (!pq.empty()) {
+        auto [d, cell] = pq.top();
+        pq.pop();
+        if (d != dist[cell]) continue;
+        auto o = hex::indexToOffset(cell, g.width);
+        for (const auto& no : hex::neighbors(o, g.width, g.height)) {
+            int u = hex::offsetToIndex(no, g.width);
+            hexpath::MoveCost mc = hexpath::moveCostOf(g.cells[u]);
+            if (!mc.passable) continue;
+            // Theo chiều xuôi: u -> cell, tốn nhiên liệu của u.
+            if (d + mc.fuel < dist[u]) {
+                dist[u] = d + mc.fuel;
+                pq.push({dist[u], u});
+            }
+        }
+    }
+    return dist;
+}
+
 inline std::vector<int> minFuelDijkstra(const hexsim::Match& match, int start) {
     const auto& g = match.grid;
     const int n = g.width * g.height;
@@ -597,7 +640,35 @@ struct BeamContext {
     bool lastDay;
     bool protectFuture;
     std::chrono::steady_clock::time_point deadline;
+    // Xăng tối thiểu để từ mỗi ô về tới hub gần nhất (minFuelToNearestHub).
+    // nullptr khi đội KHÔNG có xe tiếp liệu — khi đó quay về dùng fuelFloor.
+    const std::vector<int>* hubReserve = nullptr;
 };
+
+// Khoản nhiên liệu xe PHẢI giữ lại khi kết thúc ngày tại ô `cell`.
+//
+// Sàn cũ (`fuelFloor`) làm GỘP hai ràng buộc vốn khác hẳn nhau:
+//   (a) chống mắc kẹt — luôn cần, và chỉ cần đủ xăng để về tới hub;
+//   (b) tích trữ cho cả trận — CHỈ cần khi đội không có xe tiếp liệu, vì khi
+//       đó nhiên liệu là ngân sách cố định không tái tạo được.
+// Vì luôn áp (b) nên nó siết oan đúng lúc không cần: đo thật trên m-1565
+// (fuelCap=200, 10 ngày) sàn ép giữ 166/200 xăng, tức mỗi ngày chỉ được tiêu
+// 34 xăng ≈ 68/200 bước — nên gần như MỌI xe, MỌI ngày đều dừng ở ~1/3 ngày
+// (đo được 68/70 lượt (xe,ngày) còn thừa bước). Trên bản đồ kho dày điều này
+// rất đắt: m-1566 chỉ lấy 472/1050 = 44% trần.
+//
+// Ngược lại, bỏ hẳn sàn khi có hub thì mất luôn (a) và xe tự mắc kẹt: đo thật
+// arena tụt 5934 -> 4324, thắng 25/30 thay vì 30/30.
+//
+// Nay tách đúng hai việc: CÓ hub thì chỉ đòi (a) — đủ xăng về tới hub gần
+// nhất, tính chính xác theo địa hình; KHÔNG có hub thì giữ nguyên (b).
+inline int requiredFuelReserve(const BeamContext& ctx, int cell) {
+    if (ctx.hubReserve && cell >= 0 && cell < static_cast<int>(ctx.hubReserve->size())) {
+        int need = (*ctx.hubReserve)[cell];
+        if (need < kInf) return need;
+    }
+    return ctx.fuelFloor;
+}
 
 struct BeamNode {
     int cell, fuel, t;
@@ -661,7 +732,7 @@ inline RouteResult finalizeNode(const BeamContext& ctx, const std::vector<int>& 
                                 const BeamNode& node) {
     uint32_t mask = ctx.router.activeMask(node.t);
     bool atHub = ctx.router.isHubCell(node.cell, mask);
-    bool readyHere = atHub || node.fuel >= ctx.fuelFloor;
+    bool readyHere = atHub || node.fuel >= requiredFuelReserve(ctx, node.cell);
     RouteResult best;
     best.actions = node.actions;
     best.collected = node.collected;
@@ -811,6 +882,95 @@ inline RouteResult harvestTour(const BeamContext& ctx, const hexsim::AgentState&
     return rolloutNode(ctx, ledger, node);
 }
 
+// Dựng một lộ trình đi qua CÁC QUÁN THEO ĐÚNG THỨ TỰ cho trước, rồi tham lam
+// gặt tiếp phần ngân sách còn thừa. Đây là mảnh còn thiếu để làm được các
+// toán tử tìm kiếm cục bộ chuẩn của Team Orienteering (2-opt, Or-opt): muốn
+// thử "đảo thứ tự đoạn này" hay "chuyển quán kia lên trước" thì phải dựng lại
+// được tuyến từ một thứ tự tuỳ ý.
+//
+// LƯU Ý QUAN TRỌNG (lý do trước đây hoãn việc này): lộ trình KHÔNG phải hoán
+// vị của danh sách quán nó ghé — collectAlongPath còn thu "tiện đường" những
+// quán nằm trên đường đi giữa hai chặng. Nên đổi thứ tự làm đổi luôn tập quán
+// ăn ké, và KHÔNG có công thức delta O(1) như 2-opt cổ điển trên TSP. Vì vậy
+// ở đây dựng lại hẳn rồi chấm điểm thật — đắt hơn nhưng đúng, và vẫn rẻ hơn
+// beam nhiều vì chỉ là một chuỗi truy vấn đường đi.
+//
+// Bỏ qua quán không tới được/không đủ ngân sách thay vì bỏ cuộc, để một thứ
+// tự "hơi xấu" vẫn cho ra tuyến hợp lệ (chỉ ngắn hơn) — nhờ vậy toán tử cục
+// bộ luôn có ứng viên để so, không bị kẹt.
+inline RouteResult buildRouteFromSpotOrder(const BeamContext& ctx,
+                                           const hexsim::AgentState& agent,
+                                           const std::vector<int>& order,
+                                           const std::vector<int>& ledger) {
+    BeamNode node;
+    node.cell = hex::offsetToIndex(agent.pos, ctx.match.grid.width);
+    node.fuel = agent.fuel;
+    node.t = 0;
+    for (int spot : order) {
+        if (spot < 0 || spot >= static_cast<int>(ctx.spotCell.size())) continue;
+        if (spot < 128 && node.visited.test(spot)) continue;  // đã ăn ké dọc đường
+        if (ledger[spot] <= 0) continue;
+        uint32_t mask = ctx.router.activeMask(node.t);
+        const auto& options =
+            ctx.router.routes(node.cell, node.fuel, mask, ctx.spotCell[spot], ctx.budgetSteps);
+        const PathOption* pick = nullptr;
+        for (const auto& opt : options) {
+            if (node.t + opt.steps > ctx.budgetSteps) continue;
+            pick = &opt;  // options sắp theo số bước tăng dần -> lấy cái đầu tiên vừa
+            break;
+        }
+        if (!pick) continue;
+        PathOption chosen = *pick;  // SAO CHÉP: routes() sau đó có thể làm hỏng tham chiếu
+        collectAlongPath(ctx, ledger, node, chosen);
+    }
+    return rolloutNode(ctx, ledger, node);  // vét nốt ngân sách thừa
+}
+
+// TÌM KIẾM CỤC BỘ trên THỨ TỰ GHÉ QUÁN — bộ toán tử chuẩn của Team
+// Orienteering (2-opt: đảo ngược một đoạn; Or-opt/relocate: nhấc một quán sang
+// vị trí khác) mà LNS trước đây HOÀN TOÀN THIẾU — nó chỉ biết tháo nguyên
+// tuyến rồi dựng lại, không bao giờ tinh chỉnh thứ tự của một tuyến đã có.
+//
+// VÌ SAO ĐÁNG LÀM: đo trên trận thật m-1568 (32 quán, kho 133/ngày) bot tốn
+// ~22 bước cho mỗi quán ghé được, trong khi khoảng cách lân cận gần nhất
+// trung bình chỉ ~5,6 bước — tức tuyến đi dài gấp ~4 lần mức lý thuyết. Trên
+// bản đồ kho dày, quãng đường (không phải kho, không phải nhiên liệu) mới là
+// nút thắt: chỉ lấy được 47% trần.
+//
+// Chỉ nhận khi điểm lộ trình THỰC SỰ tốt hơn, nên không bao giờ làm xấu đi.
+// Dừng ngay khi hết giờ — mỗi lần thử phải dựng lại tuyến nên không rẻ.
+inline RouteResult localSearchSpotOrder(const BeamContext& ctx,
+                                        const hexsim::AgentState& agent,
+                                        const RouteResult& start,
+                                        const std::vector<int>& ledger, std::mt19937& rng) {
+    RouteResult best = start;
+    if (best.collected.size() < 3) return best;  // dưới 3 quán thì không có gì để sắp lại
+    std::vector<int> order = best.collected;
+    const int kTries = 12;
+    for (int t = 0; t < kTries; ++t) {
+        if (std::chrono::steady_clock::now() >= ctx.deadline) break;
+        std::vector<int> cand = order;
+        size_t n = cand.size();
+        if (n < 3) break;
+        size_t i = rng() % n, j = rng() % n;
+        if (i > j) std::swap(i, j);
+        if (i == j) continue;
+        if (rng() % 2 == 0) {
+            std::reverse(cand.begin() + i, cand.begin() + j + 1);  // 2-opt
+        } else {
+            int moved = cand[j];                                   // Or-opt
+            cand.erase(cand.begin() + j);
+            cand.insert(cand.begin() + i, moved);
+        }
+        RouteResult built = buildRouteFromSpotOrder(ctx, agent, cand, ledger);
+        if (built.score > best.score) {
+            best = built;
+            order = built.collected;  // nhận cải thiện rồi tiếp tục từ tuyến mới
+        }
+    }
+    return best;
+}
+
 // Dựng lại trạng thái (ô, xăng, thời gian, tập đã ghé...) sau khi đã đi đúng
 // `keepCollected` lần ghé ĐẦU TIÊN của một lộ trình đã có — bằng cách "replay"
 // lại các lệnh (Move/Wait) của lộ trình đó, tính chi phí đúng như validatePlan
@@ -952,7 +1112,8 @@ inline RouteResult beamSearchPatrol(const BeamContext& ctx, const hexsim::AgentS
         if (children.empty()) break;
         std::sort(children.begin(), children.end(),
                   [&ctx](const BeamNode& a, const BeamNode& b) {
-                      return a.beamScore(ctx.fuelFloor) > b.beamScore(ctx.fuelFloor);
+                      return a.beamScore(requiredFuelReserve(ctx, a.cell)) >
+                             b.beamScore(requiredFuelReserve(ctx, b.cell));
                   });
         if (static_cast<int>(children.size()) > opts.beamWidth) children.resize(opts.beamWidth);
         for (const auto& child : children) {
@@ -1428,6 +1589,15 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
 
     std::vector<HubWindow> hubs = computeHubs(false);
     ParetoRouter router(match, hubs, opts.pathBranch);
+    // Dự trữ nhiên liệu theo TỪNG Ô (xem requiredFuelReserve). Chỉ có ý nghĩa
+    // khi đội thực sự có xe tiếp liệu; không có hub thì để rỗng và quay về
+    // sàn tích trữ cả trận như cũ.
+    std::vector<int> hubReserve;
+    auto refreshHubReserve = [&]() {
+        hubReserve = refuelIdx.empty() ? std::vector<int>() : minFuelToNearestHub(match, hubs);
+    };
+    refreshHubReserve();
+    auto reservePtr = [&]() { return hubReserve.empty() ? nullptr : &hubReserve; };
 
     // ---- 2. Nhiều lượt lập kế hoạch toàn đội ----
     // Mỗi lượt (pass) lập tuần tự từng xe theo một thứ tự. Ngoài các lượt xoay
@@ -1498,7 +1668,8 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                             agentFuelFloor(team.agents[pi].fuel),
                             lastDay,
                             agentProtectFuture(team.agents[pi].fuel),
-                            perAgentDeadline};
+                            perAgentDeadline,
+                            reservePtr()};
             RouteResult route;
             int agentLimit = leader ? limitPieces : -1;
             if (leader && forcedBrand >= 0) {
@@ -1547,6 +1718,7 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
         if (pass == 1 && !best.routes.empty()) {
             hubs = computeHubs(true);
             router = ParetoRouter(match, hubs, opts.pathBranch);
+            refreshHubReserve();  // hub vừa dời -> dự trữ phải tính lại
             // Mốc hub vừa đổi (dời điểm hẹn theo lộ trình pass 0) — lộ trình
             // đã chốt trong `best` được sinh/kiểm với hub CŨ, có thể không còn
             // hợp lệ với mốc thời gian hub MỚI (bug thật tìm bằng arena
@@ -1608,7 +1780,8 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                             agentFuelFloor(team.agents[pi].fuel),
                             lastDay,
                             agentProtectFuture(team.agents[pi].fuel),
-                            perAgentDeadline};
+                            perAgentDeadline,
+                            reservePtr()};
             RouteResult route = harvestTour(ctx, team.agents[pi], ledger, opts);
             if (!routeValidForAgent(pi, route.actions)) continue;
             for (int s : route.collected) --ledger[s];
@@ -1963,7 +2136,8 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                                 agentFuelFloor(team.agents[pi].fuel),
                                 lastDay,
                                 agentProtectFuture(team.agents[pi].fuel),
-                                agentDeadline};
+                                agentDeadline,
+                            reservePtr()};
                 RouteResult route = beamSearchPatrol(ctx, team.agents[pi], ledger, opts);
                 RouteResult harvested = harvestTour(ctx, team.agents[pi], ledger, opts);
                 if (harvested.score > route.score) route = harvested;
@@ -1978,6 +2152,16 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                         replayPrefix(ctx, team.agents[pi], current.routes[pi], keep, ledger);
                     RouteResult segRoute = rolloutNode(ctx, ledger, checkpoint);
                     if (segRoute.score > route.score) route = segRoute;
+                }
+                // Ứng viên thứ tư: tinh chỉnh THỨ TỰ ghé quán của tuyến tốt
+                // nhất vừa có (2-opt / Or-opt). Ba ứng viên trên đều SINH tuyến
+                // từ đầu theo kiểu tham lam "quán gần nhất kế tiếp"; không cái
+                // nào biết sắp lại một tuyến đã có — đúng khoảng trống mà bộ
+                // toán tử cục bộ lấp vào.
+                {
+                    RouteResult improved = localSearchSpotOrder(ctx, team.agents[pi], route,
+                                                                ledger, rng);
+                    if (improved.score > route.score) route = improved;
                 }
                 if (!routeValidForAgent(pi, route.actions)) {
                     candidateOk = false;
@@ -2057,9 +2241,20 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
         for (int pi : patrolIdx)
             for (int s : best.routes[pi].collected) --ledgerAll[s];
 
+        // Ưu tiên xe ĐANG RẢNH NHẤT trước (nhiều bước thừa nhất), thay vì xoay
+        // vòng theo ngày. Bước vét chỉ được ~12% ngân sách nên rất dễ hết giờ
+        // giữa chừng; khi đó thứ tự quyết định ai được cứu. Bug thật đo trên
+        // trận m-1562 (thua sát 6 phần: 309 so với 315): CẢ 6 lượt bỏ sót đều
+        // ở NGÀY 0 — nặng nhất là một xe còn nguyên 200/200 bước và 200/200
+        // xăng (tức không hề di chuyển, do đói thời gian lúc cache còn lạnh)
+        // trong khi có quán còn kho chỉ cách 17 bước. Xe đó đáng cứu nhất
+        // nhưng lại nằm cuối hàng đợi xoay vòng.
         std::vector<int> order = patrolIdx;
-        std::rotate(order.begin(), order.begin() + dayRotation % std::max<size_t>(1, order.size()),
-                    order.end());
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+            int leftA = stepsToday - best.routes[a].usedSteps;
+            int leftB = stepsToday - best.routes[b].usedSteps;
+            return leftA > leftB;
+        });
         for (size_t k = 0; k < order.size(); ++k) {
             if (std::chrono::steady_clock::now() >= deadline) break;
             int pi = order[k];
@@ -2085,7 +2280,8 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                             agentFuelFloor(team.agents[pi].fuel),
                             lastDay,
                             agentProtectFuture(team.agents[pi].fuel),
-                            perAgentDeadline};
+                            perAgentDeadline,
+                            reservePtr()};
             BeamNode tail =
                 replayPrefix(ctx, team.agents[pi], cur, cur.collected.size(), ledger);
             RouteResult extended = rolloutNode(ctx, ledger, tail);
@@ -2096,7 +2292,8 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
             // (mô phỏng đầy đủ, xăng tích luỹ) TỤT 6030 -> 5087 và thắng
             // 28/30 thay vì 30/30. Chỉ nhận phần vét nếu vẫn giữ đủ sàn; ngày
             // cuối sàn = 0 nên vẫn dốc toàn lực.
-            if (extended.pieces > cur.pieces && extended.endFuel >= ctx.fuelFloor &&
+            if (extended.pieces > cur.pieces &&
+                extended.endFuel >= requiredFuelReserve(ctx, extended.endCell) &&
                 routeValidForAgent(pi, extended.actions))
                 best.routes[pi] = std::move(extended);
 
