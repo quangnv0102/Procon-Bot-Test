@@ -498,22 +498,39 @@ static void testLnsExploitsExtraBudget() {
     m.teams = {team};
     m.startDay();
 
-    hexplanner::PlannerOptions smallOpts;
-    smallOpts.timeBudgetMs = 30;
-    smallOpts.lnsSeed = 777;
-    auto smallPlan = hexplanner::planTeamDay(m, 0, smallOpts);
+    // TRAN mot ngay cua dung instance nay = Sum min(kho_i, so xe thu) = 71 phan
+    // (luat: moi xe chi lay 1 phan/quan/ngay, kho <= 4 < 8 xe nen bang Sum kho).
+    long long ceiling = 0;
+    for (const auto& d : m.destinations) ceiling += std::min(d.maxStock, 8);
+
+    // MOC DA DOI (BTC, 2026-08-06, sau khi thay ParetoRouter bang RouteTable):
+    // ban CU can >300ms ma VAN chua cham tran, nen test cu so 30ms voi 300ms va
+    // doi 300ms hon han. Bang tra Pareto nguoc lam mot truy van duong re di
+    // 41-527 lan, nen gio bot CHAM TRAN NGAY TU 15ms -> 30ms va 300ms bang nhau
+    // va test cu that bai. Do khong phai hoi quy: quet ngan sach cho thay
+    // 5ms->3 phan, 15ms->71 (tran), va giu nguyen 71 toi 3000ms.
+    //
+    // Nen doi moc xuong dung vung con phan biet duoc, VA them mot khang dinh
+    // MANH HON han test cu: phai dat DUNG tran trong ngan sach nho.
+    hexplanner::PlannerOptions tinyOpts;
+    tinyOpts.timeBudgetMs = 5;
+    tinyOpts.lnsSeed = 777;
+    auto tinyPlan = hexplanner::planTeamDay(m, 0, tinyOpts);
 
     hexplanner::PlannerOptions bigOpts;
-    bigOpts.timeBudgetMs = 300;
+    bigOpts.timeBudgetMs = 30;
     bigOpts.lnsSeed = 777;
     auto bigPlan = hexplanner::planTeamDay(m, 0, bigOpts);
 
     expect(bigPlan.valid, "LNS: ke hoach ngan sach lon van hop le");
-    expect(bigPlan.plannedPieces > smallPlan.plannedPieces,
-           "LNS: ngan sach lon (300ms) phai nhat duoc NHIEU HON ro ret ngan sach nho "
-           "(30ms) nho lap them nhieu vong thao-lap, got big=" +
+    expect(bigPlan.plannedPieces > tinyPlan.plannedPieces,
+           "LNS: ngan sach lon (30ms) phai nhat duoc NHIEU HON ngan sach ti hon "
+           "(5ms), got big=" +
                std::to_string(bigPlan.plannedPieces) +
-               " small=" + std::to_string(smallPlan.plannedPieces));
+               " tiny=" + std::to_string(tinyPlan.plannedPieces));
+    expect(bigPlan.plannedPieces >= ceiling,
+           "LNS: chi 30ms phai CHAM TRAN " + std::to_string(ceiling) + " phan, got " +
+               std::to_string(bigPlan.plannedPieces));
 }
 
 // Test 16 (Fix 0, BTC 2026-07-28): beamScore() TRUOC DAY mu hoan toan voi

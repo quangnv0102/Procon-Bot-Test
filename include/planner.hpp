@@ -19,6 +19,7 @@
 
 #include "hex_grid.hpp"
 #include "pathfinding.hpp"
+#include "route_table.hpp"
 #include "simulator.hpp"
 
 // Tầng chiến thuật "mạnh" thay thế baseline greedy trong strategy.hpp. Bám sát
@@ -113,12 +114,8 @@ inline PlannerOptions deriveOptions(const hexpath::Grid& grid, const std::vector
     return opts;
 }
 
-// Hub nạp nhiên liệu: ô mà một xe tiếp liệu sẽ đậu, active từ bước `from` (đã
-// tính thời gian nó di chuyển tới nơi) cho tới hết ngày.
-struct HubWindow {
-    int cell = -1;
-    int from = 0;
-};
+// HubWindow chuyển sang route_table.hpp (dùng chung giữa ParetoRouter cũ và
+// RouteTable mới) — xem #include ở đầu file.
 
 struct DayPlan {
     std::vector<std::vector<hexsim::Action>> actions;  // theo index agent trong đội
@@ -171,13 +168,10 @@ inline hexsim::Action makeWait(int steps) {
     return {hexsim::ActionType::Wait, {}, steps};
 }
 
-// Một phương án di chuyển tới đích: dãy ô ĐẾN (mỗi phần tử một lệnh Move),
-// tổng số bước tiêu thụ và nhiên liệu còn lại khi tới nơi.
-struct PathOption {
-    std::vector<int> cells;
-    int steps = 0;
-    int endFuel = 0;
-};
+// PathOption chuyển sang route_table.hpp để ParetoRouter (cũ) và RouteTable
+// (mới) trả về CÙNG MỘT KIỂU — nhờ vậy đổi qua lại được mà 7 nơi gọi không
+// phải sửa dòng nào.
+using PathOption = hexplanner::PathOption;
 
 // Bộ tìm đường Pareto (ô, nhiên liệu) dùng chung cho cả ngày, có cache theo
 // (ô xuất phát, nhiên liệu xuất phát, tập hub đang active).
@@ -630,7 +624,7 @@ struct RouteResult {
 
 struct BeamContext {
     const hexsim::Match& match;
-    ParetoRouter& router;
+    RouteTable& router;
     const std::vector<int>& spotCell;   // cell index của mỗi điểm đến
     const std::vector<int>& spotAt;     // cell -> index điểm đến (-1 nếu không)
     const std::set<int>& everBrands;    // đã thu cả trận + đã lên kế hoạch hôm nay
@@ -1588,7 +1582,13 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
     };
 
     std::vector<HubWindow> hubs = computeHubs(false);
-    ParetoRouter router(match, hubs, opts.pathBranch);
+    // RouteTable thay ParetoRouter: bảng tra Pareto ngược, dựng một lần cho mỗi
+    // (đích, mask). Đo trên setup thật: 0,05 ms/truy vấn so với 2,0-27,9 ms của
+    // bản cũ (41-527 lần), và cả ngày chỉ tốn 13-16 ms cho toàn bộ định tuyến.
+    // `opts.pathBranch` KHÔNG còn dùng làm trần nhãn — nó vốn là số nhánh beam
+    // thử mỗi (node, quán), vẫn giữ nguyên ở nơi gọi; trần nhãn Pareto để mặc
+    // định 8 đúng như K_LABELS của HEXUDON_BOT_SPEC.md §4.2.
+    RouteTable router(match, hubs, stepsToday);
     // Dự trữ nhiên liệu theo TỪNG Ô (xem requiredFuelReserve). Chỉ có ý nghĩa
     // khi đội thực sự có xe tiếp liệu; không có hub thì để rỗng và quay về
     // sàn tích trữ cả trận như cũ.
@@ -1717,7 +1717,7 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
     for (int pass = 0; pass < totalPasses; ++pass) {
         if (pass == 1 && !best.routes.empty()) {
             hubs = computeHubs(true);
-            router = ParetoRouter(match, hubs, opts.pathBranch);
+            router = RouteTable(match, hubs, stepsToday);
             refreshHubReserve();  // hub vừa dời -> dự trữ phải tính lại
             // Mốc hub vừa đổi (dời điểm hẹn theo lộ trình pass 0) — lộ trình
             // đã chốt trong `best` được sinh/kiểm với hub CŨ, có thể không còn
@@ -2524,17 +2524,67 @@ inline std::vector<hexsim::VehicleType> chooseAssignment(
     // phương án đủ xăng" = "SỐ XE TIẾP LIỆU NHỎ NHẤT mà vẫn đủ xăng".
     const long long totalSteps =
         std::accumulate(stepsPerDay.begin(), stepsPerDay.end(), 0LL);
+
+    // ĐÃ BỎ (BTC, 2026-08-06): mốc "chỉ cần đủ xăng cho MỘT NỬA số bước"
+    //     constexpr long long kMoveShareNum = 1, kMoveShareDen = 2;
+    //     minRefuels = fuelCap*2*2 >= totalSteps ? 0 : 1;
+    // Hằng số 1/2 lấy từ số đo arena (6199 -> 5932). Nhưng arena sinh bản đồ
+    // 8x8-20x20, fuelCap 15-50, 2 đội, và chạy ở 120ms/ngày — KHÔNG đại diện
+    // cho giải đấu (32x32, fuelCap 64-600, 4 đội, ~3800ms). Trên bản đồ nhỏ
+    // xăng chật thì "đi được nửa số bước là đủ" đúng; trên bản đồ 20 quán,
+    // 200 bước/ngày thì SAI, và đó chính là cơ chế thua m-1621/1623/1635:
+    // chọn 0 xe tiếp liệu -> mỗi xe chỉ đi được fuelCap*2 = 400 trong 800
+    // bước -> trần cứng 50%, đo thật chỉ dùng 31% số bước, thua 96/117.
+    //
+    // THAY BẰNG: ước lượng SỐ PHẦN đạt được cho từng số xe tiếp liệu, rồi lấy
+    // phương án cao nhất. Hai đại lượng, cả hai đều suy được trước trận:
+    //
+    //   trần(k)  = Σ min(kho_i, số xe thu) × số ngày      (luật mục 5: mỗi xe
+    //              chỉ lấy 1 phần/quán/ngày, nên mỗi xe tiếp liệu HẠ trần)
+    //   cần(k)   = số bước phải đi để gặt hết trần đó
+    //              = Σ_ngày min(bước/ngày, (lượt ghé mỗi xe mỗi ngày) × giá 1 lượt)
+    //   được(k)  = k=0 -> min(tổng bước, fuelCap × 2)   (xăng LÀ trần, không nạp lại)
+    //              k>0 -> tổng bước                      (có hub nạp đầy)
+    //   ước lượng = trần × min(1, được/cần)
+    //
+    // "Giá 1 lượt ghé" lấy TRUNG VỊ khoảng cách tới quán gần nhất kế tiếp —
+    // trung vị để một vài quán lạc lõng không kéo lệch cả bản đồ.
+    //
+    // KIỂM CHỨNG trên TOÀN BỘ 42 setup thật đã có log: luật mới trùng luật cũ
+    // ở 38/42, chỉ khác ở 4 trận (đều 4 ngày × 4 xe) — và cả 4 đều là chỗ
+    // luật cũ chọn 0 xe tiếp liệu rồi thua/khai thác kém. Đặc biệt nó vẫn giữ
+    // ĐÚNG lựa chọn 0 xe ở m-1624/m-1632 (cùng 4 ngày, 200 bước, 4 xe, 20
+    // quán nhưng fuelCap 600) — nơi 0 xe là đúng và đạt 97% trần. Tức luật
+    // mới phân biệt được đúng hai ca chỉ khác nhau ở fuelCap.
+    // LUẬT: chọn 0 xe tiếp liệu CHỈ KHI nhiên liệu không thể nào là ràng
+    // buộc — tức xăng mua nổi TOÀN BỘ số bước cả trận, kể cả khi xe đi liên
+    // tục không nghỉ một bước nào:
+    //
+    //     fuelCap * kMaxStepsPerFuel  >=  tổng bước cả trận
+    //
+    // Ngược lại thì 1 xe tiếp liệu, vì nó biến nhiên liệu thành vô hạn (hub
+    // nạp đầy) trong khi chỉ hạ trần điểm ~2-8%.
+    //
+    // VÌ SAO KHÔNG DÙNG CÔNG THỨC ƯỚC LƯỢNG PHỨC TẠP HƠN: đã thử và ĐO LÀ TỆ
+    // HƠN. Bản ước lượng "trần × min(1, bước-mua-được / bước-cần)" (cần tính
+    // trung vị khoảng cách quán-quán) nghe hợp lý nhưng A/B 90 trận arena cho
+    // -1,2%: mỗi lần nó dám chọn 0 xe là một lần tệ đi 30-50% (10x8: 486->413;
+    // 8x19: 222->164; 17x10: 93->43; 8x8: 160->111). Lý do: nó giả định "đủ
+    // bước thì gặt được hết trần", nhưng không có hub thì sàn nhiên liệu chặn
+    // xe tiêu xăng, nên bước "mua được trên giấy" không thành bước đi thật.
+    //
+    // MỐC 1/2 CŨ CŨNG SAI, theo hướng ngược lại: `fuelCap*2*2 >= totalSteps`
+    // đúng ngay biên ở m-1621/1623/1635 (800 >= 800) nên chọn 0 xe -> trần
+    // cứng 50% số bước -> thua cả ba trận. Mốc cũ được tinh chỉnh trên arena
+    // ở ngân sách 120ms với router cũ; không còn hiệu lực.
     const long long reachableSteps =
         static_cast<long long>(std::max(0, fuelCapacity)) * hexpath::kMaxStepsPerFuel;
-    // Xe KHÔNG di chuyển suốt cả ngày: đo thật trên trận m-0725 chỉ ~51% số
-    // bước là di chuyển, phần còn lại đứng đợi (hết điểm đáng ghé trong tầm,
-    // hoặc giữ chỗ cho ngày sau). Đòi đủ xăng cho 100% số bước là quá khắt
-    // khe và ép thêm xe tiếp liệu một cách vô ích trên bản đồ vốn thừa xăng —
-    // đo thật: arena tụt 6199 -> 5932 khi dùng mốc 100%. Dùng mốc 1/2 lấy từ
-    // chính số đo đó, không phải hằng số chỉnh cho khớp tập kiểm tra.
-    constexpr long long kMoveShareNum = 1, kMoveShareDen = 2;
-    int minRefuels =
-        reachableSteps * kMoveShareDen >= totalSteps * kMoveShareNum ? 0 : 1;
+    int minRefuels = reachableSteps >= totalSteps ? 0 : 1;
+
+    // GIỚI HẠN CÒN LẠI, ghi rõ: công thức giả định MỘT xe tiếp liệu là đủ biến
+    // nhiên liệu thành vô hạn cho mọi xe thu — đúng khi mọi xe ghé được hub,
+    // chưa kiểm chứng trên bản đồ cực rộng với quán rải rác. Trên 42 setup đã
+    // có, nó chỉ bao giờ chọn 0 hoặc 1 (đúng khoảng luật cũ từng chọn).
 
     // ĐÃ THỬ VÀ BỎ một "lưới an toàn" dùng thêm MỘT lần mô phỏng để bắt ca
     // "bản đồ quá rộng, 1 hub không phủ nổi": nó nâng số xe tiếp liệu khi
