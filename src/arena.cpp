@@ -10,6 +10,8 @@
 //
 // Cách dùng:
 //   ./arena.exe [--matches N] [--seed S] [--budget-ms M] [--verbose]
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <random>
@@ -24,6 +26,9 @@ using namespace hexsim;
 using namespace hexpath;
 
 namespace {
+
+// Bốn đội đúng như giải đấu (ta + 3 bot BTC).
+constexpr int kTeams = 4;
 
 struct ArenaConfig {
     int matches = 20;
@@ -50,12 +55,18 @@ GeneratedMatch generate(std::mt19937_64& rng) {
 
     GeneratedMatch out;
     Match& m = out.match;
-    int width = randint(8, 20);
-    int height = randint(8, 20);
-    if (randint(0, 4) == 0) {  // thi thoảng thử bản đồ cỡ lớn nhất thể lệ cho phép
-        width = randint(24, 32);
-        height = randint(24, 32);
-    }
+    // CỠ BẢN ĐỒ ĐÚNG NHƯ BTC CHO CHỌN (5 mức, luôn VUÔNG): 8, 12, 16, 24, 32.
+    //
+    // VÌ SAO SỬA (BTC, 2026-08-06): bộ sinh cũ cho 8..20 (80% số trận) và
+    // 24..32 (20%), nhiên liệu 15-50, 2 đội, bước 40-120 — KHÔNG khớp giải
+    // đấu chút nào. Hậu quả đo được: bot BÃO HOÀ trên bản đồ arena (32 lần
+    // ngân sách chỉ đổi +2,4% trong khi trên bản đồ thật là +8..15%), nên
+    // arena trả về "trung tính" cho gần như mọi thay đổi. Tệ hơn: hằng số
+    // kMoveShare=1/2 trong chooseAssignment từng được tinh chỉnh TRÊN CHÍNH
+    // arena này, và nó là nguyên nhân thua m-1621/1623/1635.
+    static const int kSides[] = {8, 12, 16, 24, 32};
+    const int side = kSides[randint(0, 4)];
+    int width = side, height = side;
     m.grid.width = width;
     m.grid.height = height;
     m.grid.cells.assign(width * height, CellType{Terrain::Plains, {}});
@@ -116,10 +127,10 @@ GeneratedMatch generate(std::mt19937_64& rng) {
         if (m.grid.cells[cell].terrain == Terrain::Plains) plains.push_back(cell);
     std::shuffle(plains.begin(), plains.end(), rng);
 
-    out.agents = randint(3, 8);
-    int spotCount = std::min<int>(randint(6, 16), static_cast<int>(plains.size()) / 3);
+    out.agents = randint(3, 8);  // thể lệ mục 6
+    int spotCount = std::min<int>(randint(4, 32), static_cast<int>(plains.size()) / 3);
     spotCount = std::max(spotCount, 1);
-    int brands = std::min(spotCount, randint(3, 8));
+    int brands = std::min(spotCount, randint(2, 16));
     size_t cursor = 0;
     for (int s = 0; s < spotCount && cursor < plains.size(); ++s, ++cursor) {
         int brand = s < brands ? s : randint(0, brands - 1);  // mỗi loại có >= 1 điểm
@@ -130,9 +141,18 @@ GeneratedMatch generate(std::mt19937_64& rng) {
         out.starts.push_back(hex::indexToOffset(plains[cursor], width));
     out.agents = static_cast<int>(out.starts.size());
 
-    int days = randint(4, 10);
-    for (int d = 0; d < days; ++d) m.stepsPerDay.push_back(randint(40, 120));
-    m.fuelCapacity = randint(0, 3) == 0 ? randint(80, 160) : randint(15, 50);
+    int days = randint(4, 10);  // thể lệ mục 2
+    // BƯỚC/NGÀY buộc nằm trong [W+H, 4(W+H)] và BTC kẹp trần ở 200 (nhập 256
+    // bị đổi về 200). Với 8x8 khoảng này là [16, 64] — đúng như trận thật
+    // m-1654 (8x8, 16 bước/ngày).
+    const int minStep = width + height;
+    const int maxStep = std::min(200, 4 * (width + height));
+    const int stepsPerDay = randint(minStep, maxStep);
+    for (int d = 0; d < days; ++d) m.stepsPerDay.push_back(stepsPerDay);
+    // MỨC NHIÊN LIỆU đúng 3 nấc BTC cho chọn: Thấp/Vừa/Cao = 1x/2x/3x số
+    // bước mỗi ngày (kiểm trên log: fuelLimits luôn bằng daySteps nhân 1, 2
+    // hoặc 3).
+    m.fuelCapacity = stepsPerDay * randint(1, 3);
     m.busyThreshold = randint(4, 10);
     m.jamThreshold = m.busyThreshold + randint(4, 8);
     return out;
@@ -144,15 +164,16 @@ GeneratedMatch generate(std::mt19937_64& rng) {
 void setupTeams(GeneratedMatch& gm, int budgetMs, bool mirror) {
     Match& m = gm.match;
     auto smartKinds = hexplanner::chooseAssignment(m.grid, m.destinations, gm.starts,
-                                                   m.stepsPerDay, m.fuelCapacity, budgetMs, 2,
+                                                   m.stepsPerDay, m.fuelCapacity, budgetMs, kTeams,
                                                    m.busyThreshold, m.jamThreshold);
-    if (mirror) {  // đấu gương: hai đội cùng cấu hình planner chọn
-        TeamState a, b;
-        for (int i = 0; i < gm.agents; ++i) {
-            a.agents.push_back({i, smartKinds[i], gm.starts[i], 0});
-            b.agents.push_back({i, smartKinds[i], gm.starts[i], 0});
+    if (mirror) {  // đấu gương: mọi đội cùng cấu hình planner chọn
+        m.teams.clear();
+        for (int t = 0; t < kTeams; ++t) {
+            TeamState a;
+            for (int i = 0; i < gm.agents; ++i)
+                a.agents.push_back({i, smartKinds[i], gm.starts[i], 0});
+            m.teams.push_back(a);
         }
-        m.teams = {a, b};
         return;
     }
     std::vector<VehicleType> neutralKinds(gm.agents, VehicleType::Patrol);
@@ -167,19 +188,29 @@ void setupTeams(GeneratedMatch& gm, int budgetMs, bool mirror) {
         neutralKinds[central.front().second] = VehicleType::Refuel;
     }
 
-    TeamState smart, baseline;
-    for (int i = 0; i < gm.agents; ++i) {
+    // BỐN ĐỘI, không phải hai. Lưu lượng giao thông = tổng bước dừng của MỌI
+    // đội CHIA CHO SỐ ĐỘI (thể lệ mục 4), nên mẫu số sai làm đường tắc nhanh
+    // gấp đôi thực tế. Trận thật luôn 4 đội (ta + 3 bot BTC), nên ở đây cũng
+    // 4: đội 0 dùng planner, ba đội còn lại dùng baseline greedy — vừa đúng
+    // mẫu số, vừa tạo tải đường thật thay vì đội "ma" đứng yên.
+    TeamState smart;
+    for (int i = 0; i < gm.agents; ++i)
         smart.agents.push_back({i, smartKinds[i], gm.starts[i], 0});
-        baseline.agents.push_back({i, neutralKinds[i], gm.starts[i], 0});
+    m.teams = {smart};
+    for (int t = 1; t < kTeams; ++t) {
+        TeamState baseline;
+        for (int i = 0; i < gm.agents; ++i)
+            baseline.agents.push_back({i, neutralKinds[i], gm.starts[i], 0});
+        m.teams.push_back(baseline);
     }
-    m.teams = {smart, baseline};
 }
 
 struct MatchOutcome {
     int winner = -1;
-    std::array<long long, 2> pieces{};
-    std::array<size_t, 2> types{};
-    std::array<long long, 2> dailyTypes{};
+    std::array<long long, kTeams> pieces{};
+    std::array<size_t, kTeams> types{};
+    std::array<long long, kTeams> dailyTypes{};
+    long long ceiling = 0;   // Σ min(kho_i, số xe thu của ĐỘI 0) × số ngày
 };
 
 MatchOutcome playMatch(GeneratedMatch& gm, const ArenaConfig& config) {
@@ -195,14 +226,16 @@ MatchOutcome playMatch(GeneratedMatch& gm, const ArenaConfig& config) {
         for (size_t ai = 0; ai < plan.actions.size(); ++ai)
             m.queueActions(0, static_cast<int>(ai), plan.actions[ai]);
 
-        if (config.mirror) {
-            auto plan1 = hexplanner::planTeamDay(m, 1, opts);
-            for (size_t ai = 0; ai < plan1.actions.size(); ++ai)
-                m.queueActions(1, static_cast<int>(ai), plan1.actions[ai]);
-        } else {
-            auto assignments = hexstrategy::planDay(m, 1);
-            for (auto& a : assignments)
-                m.queueActions(1, a.agentIdx, hexstrategy::pathToActions(a.path));
+        for (int t = 1; t < kTeams; ++t) {
+            if (config.mirror) {
+                auto planT = hexplanner::planTeamDay(m, t, opts);
+                for (size_t ai = 0; ai < planT.actions.size(); ++ai)
+                    m.queueActions(t, static_cast<int>(ai), planT.actions[ai]);
+            } else {
+                auto assignments = hexstrategy::planDay(m, t);
+                for (auto& a : assignments)
+                    m.queueActions(t, a.agentIdx, hexstrategy::pathToActions(a.path));
+            }
         }
 
         m.executeDay();
@@ -223,7 +256,14 @@ MatchOutcome playMatch(GeneratedMatch& gm, const ArenaConfig& config) {
 
     MatchOutcome outcome;
     outcome.winner = m.determineWinner();
-    for (int t = 0; t < 2; ++t) {
+    // TRẦN ĐIỂM của đội 0: luật "mỗi xe tối đa 1 phần/quán/ngày" (mục 5).
+    int patrols = 0;
+    for (const auto& a : m.teams[0].agents)
+        patrols += a.type == VehicleType::Patrol ? 1 : 0;
+    for (const auto& d : m.destinations)
+        outcome.ceiling += std::min<long long>(d.maxStock, patrols);
+    outcome.ceiling *= static_cast<long long>(m.stepsPerDay.size());
+    for (int t = 0; t < kTeams; ++t) {
         outcome.pieces[t] = m.teams[t].totalPortionsCollected;
         outcome.types[t] = m.teams[t].distinctTypesEver.size();
         outcome.dailyTypes[t] = m.teams[t].cumulativeDistinctTypesPerDay;
@@ -252,9 +292,21 @@ int main(int argc, char** argv) {
     }
 
     std::mt19937_64 rng(config.seed);
+    // IN NGÂN SÁCH RA ĐẦU BÁO CÁO. Lỗi thật đã mắc (BTC, 2026-08-06): mọi số
+    // đo arena trước đó chạy ở MẶC ĐỊNH 120ms trong khi trận thật là ~3800ms
+    // — sai 32 lần — mà không ai nhận ra vì báo cáo không in ngân sách.
+    std::cout << "arena: " << config.matches << " tran | seed " << config.seed
+              << " | ngan sach " << config.budgetMs << " ms/ngay | " << kTeams << " doi"
+              << (config.mirror ? " | MIRROR" : "") << "\n";
+    if (config.budgetMs < 1000)
+        std::cout << "  [!] ngan sach " << config.budgetMs
+                  << "ms THAP hon tran that (~3800ms) - ket qua chi dung de soi crash,"
+                     " KHONG dung de ket luan manh yeu\n";
+
     int wins = 0, losses = 0, draws = 0;
     long long piecesSmart = 0, piecesBase = 0;
     long long typesSmart = 0, typesBase = 0;
+    std::vector<double> pctOfCeiling;
 
     for (int game = 0; game < config.matches; ++game) {
         GeneratedMatch gm = generate(rng);
@@ -266,7 +318,10 @@ int main(int argc, char** argv) {
         losses += outcome.winner == 1 ? 1 : 0;
         draws += outcome.winner == -1 ? 1 : 0;
         piecesSmart += outcome.pieces[0];
-        piecesBase += outcome.pieces[1];
+        for (int t = 1; t < kTeams; ++t) piecesBase = std::max(piecesBase, outcome.pieces[t]);
+        if (outcome.ceiling > 0)
+            pctOfCeiling.push_back(100.0 * static_cast<double>(outcome.pieces[0]) /
+                                   static_cast<double>(outcome.ceiling));
         typesSmart += static_cast<long long>(outcome.types[0]);
         typesBase += static_cast<long long>(outcome.types[1]);
 
@@ -281,10 +336,11 @@ int main(int argc, char** argv) {
                       << " spots=" << m.destinations.size() << " agents=" << gm.agents
                       << " refuels=" << refuelsSmart << "/" << refuelsBase
                       << " days=" << m.stepsPerDay.size() << " fuel=" << m.fuelCapacity
-                      << " | planner: types=" << outcome.types[0]
-                      << " daily=" << outcome.dailyTypes[0] << " pieces=" << outcome.pieces[0]
-                      << " | baseline: types=" << outcome.types[1]
-                      << " daily=" << outcome.dailyTypes[1] << " pieces=" << outcome.pieces[1]
+                      << " | planner pieces=" << outcome.pieces[0] << "/" << outcome.ceiling
+                      << " (" << (outcome.ceiling ? 100 * outcome.pieces[0] / outcome.ceiling : 0)
+                      << "%) types=" << outcome.types[0] << " daily=" << outcome.dailyTypes[0]
+                      << " | baseline best pieces="
+                      << *std::max_element(outcome.pieces.begin() + 1, outcome.pieces.end())
                       << " -> " << (outcome.winner == 0   ? "PLANNER"
                                     : outcome.winner == 1 ? "baseline"
                                                           : "draw")
@@ -294,7 +350,27 @@ int main(int argc, char** argv) {
 
     std::cout << "\n=== planner vs baseline: " << wins << " thang / " << losses << " thua / "
               << draws << " hoa (" << config.matches << " tran, seed " << config.seed << ")\n";
-    std::cout << "tong phan udon:  planner " << piecesSmart << " | baseline " << piecesBase << "\n";
+    std::cout << "tong phan udon:  planner " << piecesSmart << " | baseline tot nhat "
+              << piecesBase << "\n";
     std::cout << "tong loai udon:  planner " << typesSmart << " | baseline " << typesBase << "\n";
+    // THƯỚC CHÍNH: % trần điểm trung bình, kèm khoảng tin cậy 95%.
+    //
+    // Tỉ lệ thắng/thua so với baseline greedy VÔ NGHĨA: planner hơn nó ~7-30
+    // lần nên vẫn ra "30/0" kể cả khi bot tụt 50%. Còn "% trần" thì tụt 5% là
+    // thấy ngay, và đó đúng là đại lượng cần tối đa hoá (tiêu chí #1/#2 bão
+    // hoà ở mọi trận thật, nên trận đấu quyết bằng TỔNG PHẦN).
+    if (!pctOfCeiling.empty()) {
+        double sum = 0.0;
+        for (double x : pctOfCeiling) sum += x;
+        const double mean = sum / static_cast<double>(pctOfCeiling.size());
+        double var = 0.0;
+        for (double x : pctOfCeiling) var += (x - mean) * (x - mean);
+        const double sd = pctOfCeiling.size() > 1
+                              ? std::sqrt(var / static_cast<double>(pctOfCeiling.size() - 1))
+                              : 0.0;
+        const double ci = 1.96 * sd / std::sqrt(static_cast<double>(pctOfCeiling.size()));
+        std::cout << "%TRAN DIEM:      " << mean << "% +/- " << ci << " (95%CI, n="
+                  << pctOfCeiling.size() << ", do lech chuan " << sd << ")\n";
+    }
     return losses > wins ? 1 : 0;
 }

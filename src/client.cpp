@@ -471,7 +471,24 @@ int runLive(Config config, Logger& logger) {
                 // Đổi 700ms lấy chắc chắn là rất hời: bot vốn đã đạt 98-100%
                 // trần điểm, thêm thời gian tìm kiếm gần như không tăng điểm,
                 // còn trượt một ngày thì mất cả bản kế hoạch tốt.
-                long long leftMs = state->endsAt > 0 ? state->endsAt * 1000 - nowMs() - 1200
+                // LỀ PHẢI TỈ LỆ VỚI ĐỘ DÀI NGÀY, không cố định 1200ms. Bug thật
+                // (BTC, 2026-08-06): với daySeconds=1 thì `1000 - 1200` âm nên
+                // ngân sách rơi thẳng xuống sàn cứng 100ms — tức lề nuốt trọn
+                // cả ngày. Đo trên 8 trận daySeconds=1: NGÀY 0 luôn chỉ thu
+                // được 2-5 phần (m-1651 được 5/41 ngày 0 rồi 41/41 mọi ngày
+                // sau; m-1648 được 2,2,2,1,1,2,1,1,4,2 cả trận), và 6/8 trận
+                // đó thua — trong khi 16/16 trận daySeconds>=3 đều hạng 1.
+                //
+                // Giữ NGUYÊN 1200ms cho daySeconds >= 3 (mốc đã kiểm chứng
+                // bằng m-1486: lề 500ms làm 2 ngày trượt sang cửa sổ ngày kế
+                // tiếp -> E_NOT_ADJACENT -> tụt hạng bét). Chỉ nới cho ngày
+                // ngắn, nơi 1200ms là bất khả thi về mặt số học.
+                const long long dayMs =
+                    state->day < static_cast<int>(bot.setup.daySeconds.size())
+                        ? static_cast<long long>(bot.setup.daySeconds[state->day]) * 1000
+                        : 5000;
+                const long long margin = std::clamp<long long>(dayMs / 2, 400, 1200);
+                long long leftMs = state->endsAt > 0 ? state->endsAt * 1000 - nowMs() - margin
                                                      : config.budgetMs;
                 int budget = static_cast<int>(
                     std::min<long long>(config.budgetMs, std::max<long long>(100, leftMs)));
@@ -493,7 +510,16 @@ int runLive(Config config, Logger& logger) {
                     return ok;
                 };
 
-                int quickBudget = std::min(200, budget / 6);
+                // Bản nộp AN TOÀN: 200ms là đủ, KHÔNG chia thêm cho 6. Chia 6
+                // là lỗi thứ hai của chuỗi trên: khi ngân sách đã tụt xuống
+                // 100ms thì 100/6 = 16 -> lập kế hoạch bằng 20 MILI GIÂY. Đo
+                // trên fixture dựng từ chính các trận đó, chỉ nâng 20ms lên
+                // 150-200ms đã cho gấp 2,7-12,8 lần số phần (m-1648 63->282,
+                // m-1646 12->154, m-1643 36->97) và bão hoà ngay ở 200ms.
+                // Với ngân sách lớn (>=1200ms) `min(200, budget/6)` vốn đã
+                // bằng 200, nên đổi thành `min(budget, 200)` KHÔNG làm đổi
+                // hành vi ở daySeconds >= 3 — chỉ cứu ngày ngắn.
+                int quickBudget = std::min(200, budget);
                 auto quickStart = std::chrono::steady_clock::now();
                 auto [quickPayload, quickPlan] = bot.planDay(*state, std::max(20, quickBudget));
                 bool quickOk = submitOnce(quickPayload);
