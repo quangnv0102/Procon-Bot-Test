@@ -1,0 +1,108 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <bitset>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <map>
+#include <numeric>
+#include <optional>
+#include <queue>
+#include <random>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "../hex_grid.hpp"
+#include "../pathfinding.hpp"
+#include "../route_table.hpp"
+#include "../simulator.hpp"
+
+namespace hexplanner {
+
+
+
+constexpr int kInf = std::numeric_limits<int>::max() / 4;
+
+struct PlannerOptions {
+    int beamWidth = 96;    // số node giữ lại mỗi tầng beam
+    int pathBranch = 3;    // số phương án Pareto mỗi cặp (xuất phát, đích) — cũng
+                           // truyền vào ParetoRouter làm trần thật (trước đây có
+                           // 2 hằng số tách rời không đồng bộ, xem deriveOptions)
+    int maxLegs = 12;      // số chặng tối đa của một lộ trình trong ngày
+    int timeBudgetMs = 200;  // ngân sách thời gian lập kế hoạch mỗi ngày
+    int maxPasses = 0;     // 0 = bằng số xe tuần tra (mỗi xe được dẫn đầu 1 lượt)
+    unsigned lnsSeed = 0;  // 0 = ngẫu nhiên thật (std::random_device); khác 0 = cố định (test)
+    int poolCap = 24;      // trần số route/xe giữ lại cho B&B tái tổ hợp
+    int ruinMax = 3;       // số xe tối đa bị "tháo" mỗi vòng lặp LNS
+};
+
+// Tự suy beamWidth/pathBranch/poolCap/ruinMax/assignBudgetMs từ QUY MÔ THẬT
+// của trận (số ô, nhiên liệu hiệu dụng sau trần chính xác của Fix 2, số bước
+// ngày dài nhất, số xe tuần tra) thay vì hằng số cố định tinh chỉnh trên một
+// bản đồ lịch sử cụ thể — tinh thần Reactive Search / instance-specific
+// algorithm configuration (Battiti & Tecchiolli 1994; SATzilla/ISAC). Neo tại
+// đúng quy mô đã kiểm chứng qua nhiều trận thật (cells~1024 tức 32x32,
+// fuelCap~100-400, 8 xe tuần tra) — TẠI ĐÚNG QUY MÔ ĐÓ hàm này trả về CHÍNH
+// XÁC các giá trị mặc định cũ (không đổi hành vi đã kiểm chứng); co giãn mượt
+// theo hướng NGƯỢC với chi phí một truy vấn Dijkstra (ô * mức-nhiên-liệu) cho
+// cấu hình lớn/nhỏ hơn chưa từng gặp — bản đồ/nhiên liệu nhỏ hơn được dò rộng
+// hơn (tận dụng ngân sách dư), lớn hơn tự thu hẹp để không vượt ngân sách thời
+// gian (BTC, 2026-07-28).
+inline PlannerOptions deriveOptions(const hexpath::Grid& grid, const std::vector<int>& stepsPerDay,
+                                    int fuelCapacity, int patrolCount) {
+    PlannerOptions opts;
+    const long long cells = static_cast<long long>(grid.width) * grid.height;
+    int maxStepsPerDay = 0;
+    for (int s : stepsPerDay) maxStepsPerDay = std::max(maxStepsPerDay, s);
+    const long long effectiveFuelCap = std::min<long long>(
+        std::max(0, fuelCapacity), static_cast<long long>(maxStepsPerDay) * hexpath::kMaxFuelPerStep);
+    const long long stateSize =
+        std::max<long long>(1, cells * std::max<long long>(1, effectiveFuelCap));
+    // cells~1024 (32x32), fuelCap~100 — quy mô đa số trận thật đã kiểm chứng.
+    constexpr long long kRefStateSize = 1024LL * 100;
+    const double scale = static_cast<double>(kRefStateSize) / static_cast<double>(stateSize);
+
+    // ĐÃ THỬ VÀ BÁC BỎ (BTC, 2026-07-29) phương án "chỉ nới rộng, chặn sàn tại
+    // 96". Xuất phát từ một tương quan trên 8 trận thật (beamWidth 96-150 thắng
+    // cả 4, 24-48 thua cả 4) — nhưng đó là TƯƠNG QUAN GIẢ: beamWidth và kết quả
+    // thắng/thua đều bị chi phối bởi cùng một biến (số bước/ngày). Thí nghiệm
+    // có kiểm soát trên fixture m-0726 (200 bước/ngày) bác bỏ thẳng: nâng
+    // beamWidth 48 -> 96 làm số phần TỤT 210 -> 178. Lý do: deadline cắt tìm
+    // kiếm GIỮA CHỪNG mỗi tầng, nên beam rộng hơn = ít TẦNG hơn = lộ trình
+    // NÔNG hơn; mà ngân sách 200 bước/ngày lại cần lộ trình SÂU (nhiều chặng).
+    // Vậy "beam rộng thì vô hại vì có deadline" là sai — đánh đổi rộng/sâu là
+    // có thật. Giữ nguyên công thức co giãn hai chiều.
+    auto clampd = [](double v, double lo, double hi) { return std::max(lo, std::min(hi, v)); };
+    opts.beamWidth = static_cast<int>(std::lround(clampd(96.0 * scale, 24.0, 256.0)));
+    // sqrt(scale): pathBranch nhân dồn với beamWidth trong tổng chi phí (mỗi
+    // node beam thử pathBranch phương án) — co giãn tuyến tính CẢ HAI theo
+    // cùng scale sẽ phóng đại tốc độ co giãn lên bậc 2, vượt quá mức cần thiết.
+    opts.pathBranch = static_cast<int>(std::lround(clampd(3.0 * std::sqrt(scale), 2.0, 6.0)));
+    opts.poolCap = static_cast<int>(std::lround(clampd(24.0 * scale, 8.0, 48.0)));
+    // ruinMax phản ánh "tháo bao nhiêu xe mỗi vòng LNS cho MỘT lượt lặp có
+    // nghĩa" — phụ thuộc QUY MÔ ĐỘI (patrolCount), không phụ thuộc stateSize
+    // (chi phí máy). Ở patrolCount=8 (mọi trận thật đã kiểm chứng) công thức
+    // này cho đúng 3 — bằng hằng số cũ, không đổi hành vi hiện tại.
+    opts.ruinMax = std::max(1, static_cast<int>(std::lround(patrolCount / 3.0)));
+    return opts;
+}
+
+// HubWindow chuyển sang route_table.hpp (dùng chung giữa ParetoRouter cũ và
+// RouteTable mới) — xem #include ở đầu file.
+
+struct DayPlan {
+    std::vector<std::vector<hexsim::Action>> actions;  // theo index agent trong đội
+    long long plannedPieces = 0;
+    int plannedNewMatchBrands = 0;
+    int plannedDailyBrands = 0;
+    int readyPatrols = 0;
+    bool valid = true;
+    std::string note;
+};
+
+}  // namespace hexplanner

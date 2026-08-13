@@ -11,8 +11,10 @@
 // Cách dùng:
 //   ./arena.exe [--matches N] [--seed S] [--budget-ms M] [--verbose]
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <thread>
 #include <iostream>
 #include <random>
 #include <string>
@@ -37,6 +39,7 @@ struct ArenaConfig {
     bool verbose = false;
     int only = -1;   // >= 0: chỉ đấu trận thứ N (các trận khác vẫn sinh để giữ nguyên rng)
     bool mirror = false;  // đội 1 cũng dùng planner (đấu gương soi độ ổn định)
+    int jobs = 0;         // số trận chạy SONG SONG; 0 = tự chọn theo số nhân
 };
 
 struct GeneratedMatch {
@@ -284,6 +287,7 @@ int main(int argc, char** argv) {
         else if (arg == "--verbose") config.verbose = true;
         else if (arg == "--only") config.only = static_cast<int>(next());
         else if (arg == "--mirror") config.mirror = true;
+        else if (arg == "--jobs") config.jobs = static_cast<int>(next());
         else {
             std::cout << "usage: arena [--matches N] [--seed S] [--budget-ms M] [--verbose] "
                          "[--only N] [--mirror] [--fuel-lambda X]\n";
@@ -295,8 +299,18 @@ int main(int argc, char** argv) {
     // IN NGÂN SÁCH RA ĐẦU BÁO CÁO. Lỗi thật đã mắc (BTC, 2026-08-06): mọi số
     // đo arena trước đó chạy ở MẶC ĐỊNH 120ms trong khi trận thật là ~3800ms
     // — sai 32 lần — mà không ai nhận ra vì báo cáo không in ngân sách.
+    // SỐ LUỒNG. Các trận hoàn toàn độc lập (không có biến toàn cục ghi được;
+    // ngẫu nhiên duy nhất là mt19937 cục bộ trong planTeamDay), nên chia luồng
+    // không đổi kết quả — chỉ nhanh hơn. Mặc định = số NHÂN THẬT (không phải
+    // số luồng logic): planner chạy theo ĐỒNG HỒ, nên hai luồng chia nhau một
+    // nhân thì mỗi bên làm được ít việc hơn trong cùng deadline, làm lệch số
+    // liệu tuyệt đối.
+    const unsigned hw = std::thread::hardware_concurrency();
+    if (config.jobs <= 0) config.jobs = static_cast<int>(std::max(1u, hw / 2));
+    config.jobs = std::max(1, std::min(config.jobs, std::max(1, config.matches)));
     std::cout << "arena: " << config.matches << " tran | seed " << config.seed
               << " | ngan sach " << config.budgetMs << " ms/ngay | " << kTeams << " doi"
+              << " | " << config.jobs << " luong"
               << (config.mirror ? " | MIRROR" : "") << "\n";
     if (config.budgetMs < 1000)
         std::cout << "  [!] ngan sach " << config.budgetMs
@@ -308,11 +322,37 @@ int main(int argc, char** argv) {
     long long typesSmart = 0, typesBase = 0;
     std::vector<double> pctOfCeiling;
 
+    // SINH TUẦN TỰ rồi CHƠI SONG SONG. Phải sinh tuần tự để giữ nguyên bộ bản
+    // đồ cho mọi lần chạy cùng seed — sinh song song sẽ đổi thứ tự rút số ngẫu
+    // nhiên, bản đồ khác đi, mất khả năng so hai phiên bản trên cùng tập.
+    std::vector<GeneratedMatch> games;
+    games.reserve(static_cast<size_t>(config.matches));
+    for (int g = 0; g < config.matches; ++g) games.push_back(generate(rng));
+
+    std::vector<MatchOutcome> outcomes(static_cast<size_t>(config.matches));
+    std::vector<char> played(static_cast<size_t>(config.matches), 0);
+    std::atomic<int> cursor{0};
+    {
+        std::vector<std::thread> pool;
+        for (int t = 0; t < config.jobs; ++t) {
+            pool.emplace_back([&]() {
+                for (;;) {
+                    int g = cursor.fetch_add(1);
+                    if (g >= config.matches) break;
+                    if (config.only >= 0 && g != config.only) continue;
+                    setupTeams(games[g], config.budgetMs, config.mirror);
+                    outcomes[g] = playMatch(games[g], config);
+                    played[g] = 1;
+                }
+            });
+        }
+        for (auto& th : pool) th.join();
+    }
+
     for (int game = 0; game < config.matches; ++game) {
-        GeneratedMatch gm = generate(rng);
-        if (config.only >= 0 && game != config.only) continue;
-        setupTeams(gm, config.budgetMs, config.mirror);
-        MatchOutcome outcome = playMatch(gm, config);
+        if (!played[game]) continue;
+        const GeneratedMatch& gm = games[game];
+        const MatchOutcome& outcome = outcomes[game];
 
         wins += outcome.winner == 0 ? 1 : 0;
         losses += outcome.winner == 1 ? 1 : 0;
