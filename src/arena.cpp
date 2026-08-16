@@ -214,9 +214,21 @@ struct MatchOutcome {
     std::array<size_t, kTeams> types{};
     std::array<long long, kTeams> dailyTypes{};
     long long ceiling = 0;   // Σ min(kho_i, số xe thu của ĐỘI 0) × số ngày
+    // Số lượt (xe tuần tra, ngày) của ĐỘI 0 kết thúc ngày với xăng dưới 10% bình
+    // — tức xe gần như vô dụng cho ngày hôm sau.
+    //
+    // VÌ SAO ĐO RIÊNG: hiện tượng "xe cạn xăng nằm liệt" xuất hiện ở 9/84 trận
+    // thật đã lưu log (11%), tập trung ở cấu hình xăng = bước/ngày. Nhưng một
+    // lỗi chỉ đánh vào 11% số trận thì CHÌM NGHỈM trong tổng số phần (nhiễu
+    // giữa các bản đồ tới ±15%). Bốn thí nghiệm sửa lỗi này đều đo ra "trung
+    // tính" chính vì đo bằng tổng phần — sai chỉ số, không phải sai bản sửa.
+    // Đo thẳng số lượt kẹt thì một bản sửa giảm 11% xuống 2% sẽ thấy được ngay.
+    long long strandedDays = 0;
+    long long patrolDays = 0;
 };
 
 MatchOutcome playMatch(GeneratedMatch& gm, const ArenaConfig& config) {
+    MatchOutcome outcome;
     Match& m = gm.match;
     hexplanner::PlannerOptions opts;
     opts.timeBudgetMs = config.budgetMs;
@@ -243,6 +255,12 @@ MatchOutcome playMatch(GeneratedMatch& gm, const ArenaConfig& config) {
 
         m.executeDay();
 
+        for (const auto& a : m.teams[0].agents) {
+            if (a.type != VehicleType::Patrol) continue;
+            ++outcome.patrolDays;
+            if (a.fuel * 10 < m.fuelCapacity) ++outcome.strandedDays;
+        }
+
         if (config.only >= 0) {
             std::cout << "  day " << day << " steps=" << m.stepsPerDay[day]
                       << " | planner: planToday=" << plan.plannedDailyBrands
@@ -257,7 +275,6 @@ MatchOutcome playMatch(GeneratedMatch& gm, const ArenaConfig& config) {
         }
     }
 
-    MatchOutcome outcome;
     outcome.winner = m.determineWinner();
     // TRẦN ĐIỂM của đội 0: luật "mỗi xe tối đa 1 phần/quán/ngày" (mục 5).
     int patrols = 0;
@@ -321,6 +338,7 @@ int main(int argc, char** argv) {
     long long piecesSmart = 0, piecesBase = 0;
     long long typesSmart = 0, typesBase = 0;
     std::vector<double> pctOfCeiling;
+    long long totStranded = 0, totPatrolDays = 0;
 
     // SINH TUẦN TỰ rồi CHƠI SONG SONG. Phải sinh tuần tự để giữ nguyên bộ bản
     // đồ cho mọi lần chạy cùng seed — sinh song song sẽ đổi thứ tự rút số ngẫu
@@ -359,6 +377,8 @@ int main(int argc, char** argv) {
         draws += outcome.winner == -1 ? 1 : 0;
         piecesSmart += outcome.pieces[0];
         for (int t = 1; t < kTeams; ++t) piecesBase = std::max(piecesBase, outcome.pieces[t]);
+        totStranded += outcome.strandedDays;
+        totPatrolDays += outcome.patrolDays;
         if (outcome.ceiling > 0)
             pctOfCeiling.push_back(100.0 * static_cast<double>(outcome.pieces[0]) /
                                    static_cast<double>(outcome.ceiling));
@@ -411,6 +431,12 @@ int main(int argc, char** argv) {
         const double ci = 1.96 * sd / std::sqrt(static_cast<double>(pctOfCeiling.size()));
         std::cout << "%TRAN DIEM:      " << mean << "% +/- " << ci << " (95%CI, n="
                   << pctOfCeiling.size() << ", do lech chuan " << sd << ")\n";
+    }
+    if (totPatrolDays > 0) {
+        std::cout << "XE KET XANG:     " << totStranded << "/" << totPatrolDays
+                  << " luot (xe,ngay) = "
+                  << (100.0 * static_cast<double>(totStranded) / static_cast<double>(totPatrolDays))
+                  << "% ket thuc ngay voi xang < 10% binh\n";
     }
     return losses > wins ? 1 : 0;
 }

@@ -83,6 +83,29 @@ inline int requiredFuelReserve(const BeamContext& ctx, int cell) {
     return ctx.fuelFloor;
 }
 
+// ĐÃ THỬ VÀ BÁC BỎ (2026-08-17): siết nghĩa `ready` từ "đủ xăng về tới hub"
+// thành "còn làm việc được ngày mai" (>= 25% ngân sách bước ngày quy ra xăng),
+// chỉ áp ở finalizeNode chứ không áp khi cắt tỉa beam.
+//
+// Nhắm vào một ca CÓ THẬT: m-2893 xe PT#0 tụt 119 -> 11 -> 9 -> 7 -> 5 xăng rồi
+// từ ngày 6 tới hết trận chỉ nhích 4 bước/ngày nhặt 1 quán, vì thước đo xếp số
+// phần TRÊN xăng nên "nhích 4 bước lấy 1 phần" luôn thắng "đi nạp đầy bình".
+//
+// Đo ra VÔ HIỆU: 76 setup thật +0,12 phần/trận (t=0,13); arena 60 map -43 phần
+// (trần điểm 91,01% -> 90,84%). Ngay cả nhóm xăng eo hẹp (xăng = bước/ngày,
+// n=59) cũng chỉ +0,10 — không hơn nhóm xăng dư dả.
+//
+// (Lần thử đầu còn gộp ngưỡng vào requiredFuelReserve nên nó áp cả khi CẮT TỈA
+// beam, làm beam ưu tiên nhánh nhiều xăng ở mọi tầng -> tuyến nông đi, hỏng
+// ngay: m-2893 538->532, m-2160 448->439, m-2885 1293->1284. Tách ra chỉ áp ở
+// khâu kết thúc thì hết hại nhưng cũng hết lợi.)
+//
+// BÀI HỌC QUAN TRỌNG HƠN: ca m-2893 thật ra KHÔNG phải lỗi định giá xăng. Trận
+// đó ngày dài 1 GIÂY nên ngân sách nghĩ chỉ ~200-500ms, mà đo lại chính bản đồ
+// đó cho thấy bot đạt 371-394 phần ở 200-400ms so với 546 phần ở 4300ms. Xe cạn
+// xăng chỉ là TRIỆU CHỨNG của việc lập kế hoạch quá vội. Mọi phép đo tối ưu
+// trong phiên này đều chạy ở 4300ms — sai chế độ.
+
 struct BeamNode {
     int cell, fuel, t;
     // 128 điểm — trần thực tế đã thấy trong trận thật chỉ tới ~30, nhưng thể
@@ -158,6 +181,27 @@ inline RouteResult finalizeNode(const BeamContext& ctx, const std::vector<int>& 
     best.score = routeScore(ctx, node.newMatch, node.newDaily, node.pieces, readyHere, best.endFuel,
                             node.t);
 
+    // ĐÃ THỬ VÀ BÁC BỎ (2026-08-15): nới điều kiện thành
+    // `!readyHere || (node.pieces == 0 && node.fuel < fuelCapacity)` để xe RẢNH
+    // cũng cân nhắc chuyến đi nạp xăng.
+    //
+    // Cơ chế là CÓ THẬT và đã xác nhận bằng đọc code + log: `readyHere` nghĩa là
+    // "còn đủ xăng để VỀ TỚI hub", nên nhánh dưới đây chỉ mở khi xe ĐÃ KHÔNG CÒN
+    // về nổi — tức quá muộn. Khi xe còn vừa đủ để về (trạng thái phổ biến), lựa
+    // chọn đi nạp không bao giờ được đưa lên bàn cân. Đo trên log thật: xe PT#0
+    // ở m-2161 giữ đúng 17 xăng và ĐỨNG IM TRỌN 6 NGÀY (ngày 3-8), bỏ phí 64
+    // bước mỗi ngày, trong khi hub chỉ cách 12 xăng. Trên 72 trận đã lưu log,
+    // 121/3423 = 3,5% số lượt (xe,ngày) là đứng im TRONG KHI còn quán có kho —
+    // dồn đậm ở bản đồ có dung tích xăng ĐÚNG BẰNG ngân sách bước/ngày
+    // (m-1646/1648/1656 tới 86% số lượt).
+    //
+    // NHƯNG SỬA XONG ĐO RA VÔ HIỆU: +0,57 phần/trận (t=0,21; thắng 16, thua 15,
+    // hoà 9 trên 10 bản đồ có lãng phí thật x 4 seed). Lý do: chuyến đi nạp tốn
+    // trọn một ngày không thu được gì, mà lượng xăng thêm không quy đổi thành đủ
+    // phần ở các ngày sau — những xe đứng im thường nằm xa phần kho còn lại, mà
+    // chỗ đó các xe khác đã phủ. Bỏ, vì nhánh này chạy thêm một vòng dò hub cho
+    // MỌI node không thu được gì, tốn thời gian trong vòng lặp nóng mà không đổi
+    // lấy điểm. Ghi lại để không thử lại lần nữa.
     if (!ctx.lastDay && !readyHere) {
         // Thử chặng "về hub": chọn phương án ít bước nhất tới một hub active.
         for (const auto& hub : ctx.router.hubs()) {

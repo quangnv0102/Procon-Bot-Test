@@ -35,6 +35,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "../include/wire.hpp"
@@ -435,6 +436,15 @@ int runLive(Config config, Logger& logger) {
     // /start, trả 425 nếu chưa tới giờ). Không bắt buộc cho tính đúng (vòng lặp
     // /state bên dưới cũng tự chờ được), nhưng gọi đúng theo tài liệu để khớp
     // hành vi BTC mong đợi và có log riêng cho mốc "trận đã mở".
+    //
+    // ĐÃ THỬ VÀ HOÀN TÁC (2026-08-16): bỏ hẳn lượt gọi này ở trận ngày ngắn để
+    // thu hồi ~317ms cho ngày 0 (mỗi lượt gọi chiếm trọn một khe >= pollMs, và
+    // đo được ngày 0 chỉ có ~400ms dùng được trong khi ngày 1-9 có 713-898ms).
+    // Lý lẽ vững, con số đúng, nhưng ĐO TRÊN TRẬN THẬT thì HỎNG: 3 trận trước
+    // khi bỏ cho 317/320/320 điểm tiêu chí #2 và 1012-1060 phần; 3 trận sau khi
+    // bỏ cho 268/320/193 và 354-754 phần. Lý do: lượt gọi này neo nhịp của toàn
+    // bộ vòng lặp ngày phía sau, bỏ nó đi làm lệch pha cả trận chứ không chỉ
+    // ngày 0. Giữ nguyên.
     while (true) {
         auto rstart = http.get("/start");
         logger.log("start_poll", json::Value(json::Object{{"status", json::Value(rstart.status)}}));
@@ -445,7 +455,75 @@ int runLive(Config config, Logger& logger) {
     std::vector<bool> submitted(bot.setup.daySteps.size(), false);
     int lastDay = static_cast<int>(bot.setup.daySteps.size()) - 1;
     long long idleLoops = 0;
+
+    // ---- Hiệu chỉnh đồng hồ theo phản hồi SERVER (chỉ cho ngày NGẮN) ----
+    //
+    // VẤN ĐỀ: `endsAt` là mốc GIÂY của server, còn ta so bằng đồng hồ mili-giây
+    // của máy mình. Đo trên 3 trận thật CÙNG CẤU HÌNH (daySeconds=1, 200
+    // bước/ngày, 8 xe, 32 quán, 4 đội) cho thấy bot luôn TIN mình còn nhiều thời
+    // gian hơn thực tế 668-1158ms, và chính mức sai lệch đó quyết định thắng
+    // thua:
+    //   m-2845 tin còn 893ms (thực 225ms) -> nộp bản 2 lúc +396ms -> KỊP
+    //          -> hạng 1, 1010 phần, 1 lần bị từ chối
+    //   m-2839 tin còn 1281ms (thực 188ms) -> nộp bản 2 lúc +729ms -> TRƯỢT
+    //          -> hạng 4, 304 phần, 10 lần bị từ chối
+    //   m-2846 tin còn 1371ms (thực 213ms) -> nộp bản 2 lúc +813ms -> TRƯỢT
+    //          -> hạng 4, 648 phần, 10 lần bị từ chối
+    // Tệ hơn: nộp trượt làm bot bận tới quá nửa ngày sau, nên nó thăm dò ngày
+    // kế tiếp còn muộn hơn nữa -> VÒNG PHẢN HỒI DƯƠNG, càng ngày càng lệch
+    // (m-2839: 605->763ms; m-2846: 581->787ms), trong khi nhánh tốt tự kéo về
+    // ổn định (m-2845: 571->225ms). Cùng một bot, cùng cấu hình, kết quả 304
+    // hay 1010 phần chỉ do rơi vào nhánh nào.
+    //
+    // LỜI GIẢI: server đã nói sẵn sự thật trong mỗi phản hồi — `response_ms` là
+    // bản nộp rơi vào mili-giây thứ mấy CỦA NGÀY, đo bằng đồng hồ SERVER nên
+    // miễn nhiễm lệch đồng hồ. Từ đó suy ra mốc bắt đầu ngày theo đồng hồ LOCAL:
+    //     dayStartLocal = (lúc gửi, local) - response_ms
+    // Có mốc đó thì hạn chót thật = dayStartLocal + dayMs, không cần tin endsAt.
+    // Vì các ngày cách đều nhau đúng dayMs, một lần hiệu chỉnh là suy ra được
+    // mốc của MỌI ngày sau.
+    //
+    // CHỈ BẬT KHI dayMs <= 2000: với 58/73 trận đã lưu log (mọi trận
+    // daySeconds>=3) toàn bộ khối này bị bỏ qua, code chạy đúng nhánh cũ không
+    // khác một dòng nào — tính "không ảnh hưởng cấu hình khác" ở đây kiểm chứng
+    // được bằng ĐỌC, không cần đo. Ngày dài thì sai lệch vài trăm ms cũng chỉ là
+    // vài phần trăm ngân sách, còn lề 1200ms đã thừa sức che.
+    long long calibDayStartMs = -1;  // mốc bắt đầu (đồng hồ local) của ngày calibDay
+    int calibDay = -1;
+    long long worstOneWayMs = 0;  // độ trễ MỘT CHIỀU tệ nhất đã thấy (local -> server)
+
+    // Mốc (đồng hồ local) dự đoán cho ngày CHƯA nộp kế tiếp; -1 = chưa biết.
+    // Dùng để NGỦ đúng tới ranh giới ngày thay vì thăm dò mù — xem chú thích
+    // tại chỗ dùng ở đầu vòng lặp.
+    long long nextDayStartMs = -1;
     while (true) {
+        // NGỦ TỚI SÁT RANH GIỚI NGÀY thay vì thăm dò mù theo nhịp cố định.
+        //
+        // Thể lệ bắt buộc giãn cách >= 200ms giữa hai lượt gọi (nhanh hơn bị
+        // HTTP 429), nên KHÔNG thể hỏi dày hơn để phát hiện ngày mới sớm hơn.
+        // Nhưng sau khi đã hiệu chỉnh đồng hồ (xem khối trên), bot BIẾT ngày kế
+        // tiếp bắt đầu lúc nào theo đồng hồ của chính nó — nên chỉ cần ngủ đúng
+        // tới đó rồi hỏi MỘT lượt. Vừa giảm độ trễ phát hiện, vừa giảm số lượt
+        // gọi, và không hề chạm tới giới hạn 200ms.
+        //
+        // VÌ SAO CẦN: đo trên 2 trận sau khi sửa lệch đồng hồ (m-2847/m-2848),
+        // độ trễ phát hiện ngày mới phần lớn đã tốt (~75-145ms) nhưng vẫn vọt
+        // lên 234-340-460-613ms ở vài ngày — đúng biên độ một nhịp thăm dò
+        // 250ms rơi lệch pha. Hai ngày bị vọt đó ở m-2848 (ngày 8: 340ms, ngày
+        // 0: 613ms) là hai ngày DUY NHẤT hụt loại (27/32 và 31/32), làm mất 6
+        // điểm tiêu chí #2 và tụt từ hạng 1 xuống hạng 3 dù TỔNG PHẦN cao nhất
+        // bảng (906 so với 872 của đội nhất).
+        //
+        // Ngủ tới `mốc + 50ms` chứ không phải đúng mốc: nếu dự đoán lệch sớm
+        // vài chục ms thì lượt hỏi sẽ nhận lại ngày CŨ, và vì giãn cách tối
+        // thiểu 200ms nên phải đợi thêm 200ms nữa — đắt hơn nhiều so với 50ms
+        // đệm này.
+        if (nextDayStartMs > 0) {
+            long long waitMs = nextDayStartMs + 50 - nowMs();
+            if (waitMs > 0 && waitMs < 60000)
+                std::this_thread::sleep_for(std::chrono::milliseconds(waitMs));
+            nextDayStartMs = -1;
+        }
         auto rs = http.get("/state");
         if (rs.status == 200 && rs.body.isObject()) {
             auto state = hexwire::parseDayState(unwrap(rs.body, "agents"));
@@ -488,8 +566,56 @@ int runLive(Config config, Logger& logger) {
                         ? static_cast<long long>(bot.setup.daySeconds[state->day]) * 1000
                         : 5000;
                 const long long margin = std::clamp<long long>(dayMs / 2, 400, 1200);
-                long long leftMs = state->endsAt > 0 ? state->endsAt * 1000 - nowMs() - margin
-                                                     : config.budgetMs;
+
+                // Cổng DUY NHẤT của toàn bộ cơ chế hiệu chỉnh đồng hồ. dayMs
+                // <= 2000 tức daySeconds <= 2; mọi trận daySeconds >= 3 (58/73
+                // trận đã lưu log) đi thẳng nhánh cũ bên dưới.
+                const bool calibrateClock = dayMs <= 2000;
+
+                // Hạn chót ngày theo đồng hồ LOCAL. Khi đã hiệu chỉnh được, suy
+                // ra mốc của ngày HIỆN TẠI từ mốc ngày đã đo (các ngày cách đều
+                // đúng dayMs) — nên chỉ cần một mẫu là mọi ngày sau đều đúng.
+                auto deadlineLocalMs = [&]() -> long long {
+                    if (calibrateClock && calibDayStartMs >= 0)
+                        return calibDayStartMs +
+                               static_cast<long long>(state->day - calibDay + 1) * dayMs;
+                    return state->endsAt > 0 ? state->endsAt * 1000 : nowMs() + config.budgetMs + margin;
+                };
+                // Lề khi đã có hạn chót ĐÁNG TIN: chỉ cần che độ trễ một chiều
+                // (đo thật 5-50ms) cộng dự phòng, thay vì 500ms vốn được đặt để
+                // bù cho một hạn chót KHÔNG đáng tin. Chặn trên bằng đúng lề cũ
+                // nên không bao giờ mạo hiểm hơn hành vi hiện tại.
+                const long long calibMargin =
+                    std::clamp<long long>(worstOneWayMs * 2 + 150, 200, margin);
+                // Lề khi CHƯA hiệu chỉnh được (ngày 0 của trận ngày ngắn):
+                // `dayMs/2` là công thức quá thô ở đây — trên ngày 1000ms nó cho
+                // 500ms, mà thời gian THỰC SỰ còn lại lúc nhận trạng thái ngày 0
+                // đo được chỉ 311ms. Lề LỚN HƠN CẢ thời gian còn lại nên ngân
+                // sách rơi thẳng xuống sàn 100ms, và với 100ms planner chỉ kịp
+                // lập tuyến cho 3/8 xe (m-2850 ngày 0: số bước mỗi xe =
+                // [14,34,0,0,0,2,0,0] -> 7 phần, 7 loại; trong khi 3 trận cùng
+                // cấu hình có budget 463-847ms đều cho đủ 8 xe chạy và 31-32
+                // loại). Chính một biến này giải thích toàn bộ dao động
+                // 295-320 điểm tiêu chí #2 giữa các trận cùng cấu hình.
+                //
+                // Đây LÀ CÙNG MỘT LOẠI LỖI đã sửa một lần trước đây (lề 1200ms
+                // cố định làm ngân sách sập sàn ở daySeconds=1), chỉ là lần này
+                // do `dayMs/2` gây ra. Sửa tận gốc: lề phải phản ánh ĐỘ TRỄ MẠNG
+                // thật (đo được 5-50ms một chiều, 78-312ms khứ hồi), không phải
+                // một tỉ lệ của độ dài ngày. 250ms che trọn khứ hồi tệ nhất đã
+                // thấy, vẫn để lại ~270ms cho planner ở ca xấu nhất đo được.
+                //
+                // KHÔNG áp cho ngày dài: cổng `calibrateClock` (dayMs <= 2000)
+                // giữ nguyên lề cũ cho 58/73 trận daySeconds >= 3, nơi 1200ms đã
+                // được kiểm chứng bằng bug thật m-1486 và chiếm chưa tới 1/4
+                // ngày nên không bao giờ nuốt hết ngân sách.
+                const long long coldMargin = calibrateClock ? std::min<long long>(margin, 250) : margin;
+                const long long useMargin =
+                    (calibrateClock && calibDayStartMs >= 0) ? calibMargin : coldMargin;
+
+                long long leftMs = deadlineLocalMs() - nowMs() - useMargin;
+                if (state->endsAt <= 0 && !(calibrateClock && calibDayStartMs >= 0))
+                    leftMs = config.budgetMs;
                 int budget = static_cast<int>(
                     std::min<long long>(config.budgetMs, std::max<long long>(100, leftMs)));
 
@@ -502,12 +628,44 @@ int runLive(Config config, Logger& logger) {
                 // server tự lấy bản cuối, không cần huỷ bản đầu.
                 auto submitOnce = [&](const json::Value& payload) {
                     logger.log("output_day_actions", payload);
+                    const long long sentAt = nowMs();
                     auto pr = http.post("/actions", payload);
                     bool ok = pr.status >= 200 && pr.status < 300 && !looksRejected(pr.body);
                     logger.log(ok ? "action_accepted" : "action_rejected",
                                json::Value(json::Object{{"status", json::Value(pr.status)},
                                                         {"body", pr.body}}));
+                    // Hiệu chỉnh đồng hồ (chỉ ngày ngắn — xem khối giải thích ở
+                    // đầu vòng lặp ngày). CHỈ lấy mẫu từ bản nộp ĐƯỢC CHẤP NHẬN:
+                    // bản bị từ chối vì nộp muộn mang response_ms của NGÀY KHÁC,
+                    // dùng nó sẽ làm hỏng luôn phép hiệu chỉnh.
+                    if (calibrateClock && ok) {
+                        const json::Value& src = unwrap(pr.body, "response_ms");
+                        if (src["response_ms"].isNumber()) {
+                            long long r = src["response_ms"].asInt(-1);
+                            if (r >= 0 && r <= dayMs) {
+                                calibDayStartMs = sentAt - r;
+                                calibDay = state->day;
+                                // Độ trễ MỘT CHIỀU: server nhận lúc
+                                // (dayStart + response_ms) theo đồng hồ local,
+                                // ta gửi lúc sentAt -> hiệu là thời gian đi.
+                                long long oneWay = (calibDayStartMs + r) - sentAt;
+                                if (oneWay > worstOneWayMs) worstOneWayMs = oneWay;
+                            }
+                        }
+                    }
                     return ok;
+                };
+
+                // Đặt mốc dự đoán cho ngày kế tiếp (dùng để ngủ đúng tới ranh
+                // giới ngày ở đầu vòng lặp). Chỉ đặt khi ĐÃ hiệu chỉnh được —
+                // không có mẫu thì để -1 và vòng lặp quay về thăm dò như cũ.
+                auto setNextDayStart = [&]() {
+                    if (!calibrateClock || calibDayStartMs < 0) {
+                        nextDayStartMs = -1;
+                        return;
+                    }
+                    nextDayStartMs =
+                        calibDayStartMs + static_cast<long long>(state->day - calibDay + 1) * dayMs;
                 };
 
                 // Bản nộp AN TOÀN: 200ms là đủ, KHÔNG chia thêm cho 6. Chia 6
@@ -519,6 +677,21 @@ int runLive(Config config, Logger& logger) {
                 // Với ngân sách lớn (>=1200ms) `min(200, budget/6)` vốn đã
                 // bằng 200, nên đổi thành `min(budget, 200)` KHÔNG làm đổi
                 // hành vi ở daySeconds >= 3 — chỉ cứu ngày ngắn.
+                //
+                // ĐÃ THỬ VÀ HOÀN TÁC (2026-08-16): nới trần này lên 300ms cho
+                // ngày chưa hiệu chỉnh (ngày 0), kèm bỏ lượt gọi /start để lấy
+                // thêm ~317ms. Lý lẽ đo được và nghe rất vững: ở 200ms chỉ 5/8
+                // hạt giống phủ đủ 32 loại, ở 280ms thì 8/8. Nhưng ĐO TRÊN TRẬN
+                // THẬT thì HỎNG NẶNG — 3 trận trước khi sửa cho 317/320/320
+                // điểm tiêu chí #2 (1012-1060 phần), 3 trận sau khi sửa cho
+                // 268/320/193 (354-754 phần), tệ nhất là m-2872 chỉ nộp được
+                // 11 lần và tụt hẳn lại sau server.
+                //
+                // Bài học: hai thay đổi đó dịch chuyển nhịp của TOÀN BỘ vòng
+                // lặp ngày, không chỉ ngày 0 — mà nhịp đó là thứ đang giữ cho
+                // 9 ngày còn lại chạy tốt. Đổi một khoản lợi nhỏ, chắc chắn ở
+                // ngày 0 (thỉnh thoảng 29 thay vì 32 loại) lấy rủi ro làm lệch
+                // nhịp cả trận là lỗ nặng. Giữ 200ms.
                 int quickBudget = std::min(200, budget);
                 auto quickStart = std::chrono::steady_clock::now();
                 auto [quickPayload, quickPlan] = bot.planDay(*state, std::max(20, quickBudget));
@@ -546,15 +719,65 @@ int runLive(Config config, Logger& logger) {
                     // từ chối (m-1486), trong khi bản nộp sớm đã nằm sẵn ở
                     // server vẫn còn hiệu lực. Nếu không kịp thì giữ nguyên bản
                     // sớm, đừng mạo hiểm.
-                    long long remainMs =
-                        state->endsAt > 0 ? state->endsAt * 1000 - nowMs() : 100000;
-                    if (remainMs < 400) {
+                    // Sau bản nộp nhanh ta ĐÃ có mẫu hiệu chỉnh (nếu là ngày
+                    // ngắn), nên hạn chót ở đây đáng tin hơn hẳn lúc đầu ngày —
+                    // đúng chỗ m-2839/m-2846 nộp muộn rồi trượt sang ngày sau.
+                    long long remainMs = (calibrateClock && calibDayStartMs >= 0)
+                                             ? deadlineLocalMs() - nowMs()
+                                             : (state->endsAt > 0 ? state->endsAt * 1000 - nowMs()
+                                                                  : 100000);
+                    // Ngưỡng cũ 400ms giữ nguyên cho ngày dài. Ngày ngắn dùng
+                    // đúng độ trễ ĐO ĐƯỢC thay vì hằng số — 400ms trên ngày
+                    // 1000ms là quá thô, nó vừa bỏ lỡ cơ hội nộp còn kịp, vừa
+                    // không chặn nổi ca nộp muộn thật.
+                    const long long lateGuard =
+                        (calibrateClock && calibDayStartMs >= 0) ? calibMargin : 400;
+                    if (remainMs < lateGuard) {
                         logger.log("skip_improved_submit",
                                    json::Value(json::Object{
                                        {"remain_ms", json::Value(remainMs)},
                                        {"note", json::Value("khong du gio, giu ban nop som")}}));
                         submitted[state->day] = true;
                         bot.commitDay(plan);
+                        setNextDayStart();
+                        if (state->day >= lastDay) break;
+                        continue;
+                    }
+                    // CHỈ NỘP BẢN CẢI THIỆN KHI NÓ THẬT SỰ TỐT HƠN.
+                    //
+                    // BUG THẬT, mất trắng gần một ngày thi đấu (m-2881 ngày 5).
+                    // Bản nhanh đi 96,102,113,102,109,33,11,104 bước; bản "cải
+                    // thiện" ngay sau đó đi 0,0,0,0,0,26,0,0 — tức gần như ĐỨNG
+                    // YÊN CẢ ĐỘI. Server lấy bản nộp CUỐI (thể lệ mục 10) nên
+                    // bản dở ghi đè lên bản tốt: 3 phần thay vì ~100. Cùng hiện
+                    // tượng nhẹ hơn ở ngày 3 và 4 cùng trận (105->47, 108->81
+                    // bước), và đây chính là thứ giải thích vì sao cùng cấu hình
+                    // mà trận được 320 điểm tiêu chí #2, trận chỉ 290-295.
+                    //
+                    // Gốc lỗi: client mặc định "tính lâu hơn thì tốt hơn" và nộp
+                    // vô điều kiện. Nhưng khi hạn chót cắt ngang, planner trả về
+                    // kế hoạch DỞ DANG — hợp lệ nhưng tệ hơn hẳn bản trước.
+                    //
+                    // So đúng thứ tự tiêu chí thể lệ mục 9 (#1 loại mới cả trận
+                    // -> #2 loại trong ngày -> #3 tổng phần). Hai bản được tính
+                    // trên CÙNG một trạng thái ngày nên so trực tiếp là hợp lệ.
+                    // Không đụng planner: các trường này planner vốn đã trả về.
+                    auto rank = [](const hexplanner::DayPlan& p) {
+                        return std::make_tuple(p.valid ? 1 : 0, p.plannedNewMatchBrands,
+                                               p.plannedDailyBrands, p.plannedPieces);
+                    };
+                    if (quickOk && rank(finalPlan) < rank(quickPlan)) {
+                        logger.log(
+                            "skip_worse_improved",
+                            json::Value(json::Object{
+                                {"quick_pieces", json::Value(quickPlan.plannedPieces)},
+                                {"final_pieces", json::Value(finalPlan.plannedPieces)},
+                                {"quick_daily_brands", json::Value(quickPlan.plannedDailyBrands)},
+                                {"final_daily_brands", json::Value(finalPlan.plannedDailyBrands)},
+                                {"note", json::Value("ban cai thien TE HON, giu ban nop som")}}));
+                        submitted[state->day] = true;
+                        bot.commitDay(plan);
+                        setNextDayStart();
                         if (state->day >= lastDay) break;
                         continue;
                     }
@@ -578,6 +801,7 @@ int runLive(Config config, Logger& logger) {
                 }
                 submitted[state->day] = true;
                 bot.commitDay(plan);
+                setNextDayStart();
                 if (state->day >= lastDay) break;
             }
         }

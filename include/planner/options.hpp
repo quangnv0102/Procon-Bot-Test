@@ -39,6 +39,31 @@ struct PlannerOptions {
     unsigned lnsSeed = 0;  // 0 = ngẫu nhiên thật (std::random_device); khác 0 = cố định (test)
     int poolCap = 24;      // trần số route/xe giữ lại cho B&B tái tổ hợp
     int ruinMax = 3;       // số xe tối đa bị "tháo" mỗi vòng lặp LNS
+    // Phần trăm thời gian LNS tối đa được phép dành cho BEAM (100 = không giới
+    // hạn, tức luôn chạy beam — hành vi cũ trước 2026-08-14).
+    //
+    // VÌ SAO CẦN: profile thật cho thấy beam ăn 93% thời gian mỗi vòng lặp,
+    // khiến cả ngày chỉ chạy được 42-94 vòng LNS. Ba toán tử còn lại
+    // (harvest/SISR/2-opt) cộng lại chỉ ~5%, nên vòng lặp bỏ beam rẻ hơn cả chục
+    // lần và tổng số vòng tăng vọt (42 -> 353/ngày). Đổi chất lượng mỗi vòng lấy
+    // số lượng vòng là lời lớn ở bản đồ NHIỀU QUÁN TRÊN MỖI XE: đo trên 72 bản
+    // đồ thật, 3 seed (n=216), +6,32 phần/trận toàn cục (t=+4,92), riêng 8 xe/32
+    // quán +67,3 và 5 xe/32 quán +23,8.
+    //
+    // VÌ SAO ĐIỀU KHIỂN THEO THỜI GIAN, KHÔNG THEO XÁC SUẤT CỐ ĐỊNH: bản đầu
+    // dùng xác suất cố định 6% và LỖ ở m-2161 — âm 10/10 seed, -10,2 phần/trận.
+    // Bản đồ đó chỉ 3,7 quán mỗi xe (26 quán/7 xe) nên tuyến rất ngắn và beam
+    // vốn đã rẻ sẵn; cắt nó đi chỉ mất chất lượng mà không đổi lấy thêm vòng lặp
+    // nào đáng kể. Điều khiển theo THỜI GIAN THẬT tự xử lý cả hai chế độ mà
+    // không cần nhận dạng bản đồ: beam đắt thì tự chạy thưa, beam rẻ thì tự chạy
+    // dày. 50 chọn theo profile — tại mức xác suất 6% (mức tốt nhất đo được ở
+    // nhóm nhiều quán) beam chiếm khoảng 49% thời gian, nên 50 tái tạo đúng chế
+    // độ đó ở nơi nó đã được kiểm chứng, đồng thời tự nới ở nơi beam rẻ.
+    //
+    // Lưu ý phương pháp: mọi so sánh mức phải đo TRONG CÙNG MỘT LÔ. Đo khác lô
+    // (tranh chấp CPU khác nhau) từng cho ra hai kết luận trái ngược nhau về
+    // cùng một nhóm bản đồ, cả hai đều sai.
+    int lnsBeamTimeShare = 50;
 };
 
 // Tự suy beamWidth/pathBranch/poolCap/ruinMax/assignBudgetMs từ QUY MÔ THẬT
@@ -88,7 +113,21 @@ inline PlannerOptions deriveOptions(const hexpath::Grid& grid, const std::vector
     // nghĩa" — phụ thuộc QUY MÔ ĐỘI (patrolCount), không phụ thuộc stateSize
     // (chi phí máy). Ở patrolCount=8 (mọi trận thật đã kiểm chứng) công thức
     // này cho đúng 3 — bằng hằng số cũ, không đổi hành vi hiện tại.
-    opts.ruinMax = std::max(1, static_cast<int>(std::lround(patrolCount / 3.0)));
+    //
+    // SÀN 2 (không phải 1) khi đội có từ 2 xe tuần tra: ruinMax=1 làm
+    // `pickCount` trong LNS suy biến thành phân phối [1,1], nên MỌI vòng lặp
+    // chỉ tháo đúng 1 xe — trong khi cơ chế "đổi quán giữa 2 xe" (xe A buông
+    // quán xa, xe B đang cùng bị tháo nhặt lại) chỉ tồn tại khi >=2 xe cùng
+    // trống một lượt. Với ruinMax=1 cả một lớp lời giải bị loại vĩnh viễn bất
+    // kể chạy bao lâu. round(patrolCount/3) tụt về 1 ở patrolCount<=4 — đúng
+    // cấu hình 5 xe (4 tuần tra + 1 tiếp liệu) của 5 trận thật thua toàn bộ
+    // m-2167/2169/2172/2173/2174, nơi số phần/ngày đứng im ~58% trần bất kể
+    // trần hôm đó cao hay thấp (chữ ký của giới hạn cấu trúc, không phải
+    // thiếu thời gian). Với patrolCount>=6 công thức cũ đã >=2 nên sàn này
+    // KHÔNG đổi gì (patrolCount=7 -> 2, =8 -> 3, như cũ).
+    opts.ruinMax = patrolCount >= 2
+                       ? std::max(2, static_cast<int>(std::lround(patrolCount / 3.0)))
+                       : 1;
     return opts;
 }
 
@@ -103,6 +142,10 @@ struct DayPlan {
     int readyPatrols = 0;
     bool valid = true;
     std::string note;
+    // Số vòng lặp LNS thật sự chạy được trong ngày (chỉ để ĐO, không tham gia
+    // quyết định). Cần vì "thêm thời gian có giúp không" và "vòng lặp có đắt
+    // quá không" là hai câu hỏi khác nhau — không đo thì chỉ đoán.
+    long long lnsIterations = 0;
 };
 
 }  // namespace hexplanner

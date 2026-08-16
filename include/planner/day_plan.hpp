@@ -143,6 +143,25 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
             bool canReachSpot = false;
             for (size_t s = 0; s < spotCell.size() && !canReachSpot; ++s)
                 if (team.stock[s] > 0 && minFuel[spotCell[s]] <= a.fuel) canReachSpot = true;
+            // ĐÃ THỬ VÀ BÁC BỎ (2026-08-17): nới điều kiện cứu hộ thành
+            // `!canReachSpot || fuel*4 < fuelCap` để kéo hub về phía xe SẮP cạn
+            // thay vì đợi tới lúc đã kẹt.
+            //
+            // Nhắm vào một cơ chế CÓ THẬT ở m-2160 (thiếu 25 phần): hub không
+            // đứng yên mà đổi chỗ 6 lần trong 10 ngày (596->497->...->589->298).
+            // Xe lập lộ trình kết thúc ngày ở chỗ "còn đủ xăng về hub" tính theo
+            // hub HÔM NAY, hôm sau hub dời đi thì không với tới nữa: PT#3 ngày 4
+            // nạp đầy 100, tới ngày 7 còn 4 xăng đúng lúc hub vừa dời -> kẹt ở ô
+            // 376 suốt 3 ngày cuối. Điều kiện cũ không bắt được vì với 16 xăng
+            // xe VẪN với tới vài quán nên chưa bị coi là nghèo.
+            //
+            // Đo ra KHÔNG CÓ TÍN HIỆU: 0, 0, -4, -6, -10, +13, +6 trên 5 bản đồ.
+            // Quan trọng hơn: MÔ PHỎNG KHÔNG TÁI HIỆN ĐƯỢC ca m-2160 — trận thật
+            // 423 phần còn mô phỏng đạt 449-450 (kịch trần), nên không có gì để
+            // sửa ở đó và cũng không có cách nào kiểm chứng bản sửa. Khác biệt
+            // nằm ở lưu lượng giao thông do ĐỐI THỦ tạo ra, thứ selfplay không
+            // mô phỏng. Ghi lại để biết: ca m-2160 KHÔNG kiểm chứng được bằng
+            // công cụ hiện có, đừng sửa mò.
             if (!canReachSpot) fuelPoor.push_back({cell, a.fuel, std::move(minFuel)});
         }
         
@@ -666,6 +685,10 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
     // hoạt với BẤT KỲ daySeconds nào server đặt (5s/10s/15s/...), không cần
     // biết trước hay chỉnh tay. Nghiệm khởi tạo là `best` hiện có nên không
     // bao giờ làm xấu đi — mỗi vòng lặp chỉ có thể giữ nguyên hoặc tốt hơn.
+    long long lnsIterations = 0;  // chỉ để ĐO (xem DayPlan::lnsIterations)
+    // Bộ đếm ĐIỀU KHIỂN (không phải để đo): giữ phần thời gian beam quanh
+    // opts.lnsBeamTimeShare — xem chỗ dùng trong vòng lặp LNS bên dưới.
+    long long nsBeamSpent = 0, nsLnsSpent = 0;
     if (!patrolIdx.empty()) {
         auto teamScoreOf = [&](const std::vector<RouteResult>& routes) {
             long long pieces = 0, fuelSum = 0, readyCount = 0;
@@ -718,11 +741,56 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
         current.teamScore = best.teamScore;
         long long initPieces = 0;
         for (int pi : patrolIdx) initPieces += best.routes[pi].pieces;
+
+        // ĐÃ THỬ VÀ BÁC BỎ (2026-08-14): "ngày nào lộ trình khởi tạo đã chạm
+        // trần kho của ngày thì quay về luôn chạy beam". Lý lẽ nghe hợp lý —
+        // đã vét sạch kho thì LNS không còn phần nào để giành, mọi vòng lặp chỉ
+        // là rủi ro làm hỏng nghiệm hoàn hảo — và nó ĐÚNG với đúng thứ nhắm tới
+        // (m-2162 quay lại 12/12 lượt chạm 450, so với 10/12). Nhưng đo rộng thì
+        // LỖ NẶNG: nhóm ít xe/nhiều quán tụt từ +10,65 xuống +5,10 phần/trận, và
+        // chính nhóm bão hoà cũng tụt từ +0,92 xuống -3,00.
+        // Vì sao lý lẽ đó sai: composeScore KHÔNG chỉ đếm phần — nó còn xếp theo
+        // nhiên liệu còn lại và số xe sẵn sàng cho NGÀY SAU. Một ngày đã vét sạch
+        // kho vẫn còn rất nhiều thứ để tối ưu (kết thúc ngày ở đâu, còn bao nhiêu
+        // xăng), và đó chính là thứ quyết định các ngày tiếp theo. Bắt những ngày
+        // đó quay về beam đắt = ít vòng lặp = quản lý xăng kém đi, thiệt hại lộ
+        // rõ nhất ở m-2160 (bản đồ từng sụp vì cạn xăng 3 ngày cuối).
+        // Giá phải trả khi KHÔNG có cơ chế này: ~17% khả năng mất 3 phần trên bản
+        // đồ đã bão hoà tuyệt đối — nhỏ hơn nhiều so với thứ đánh đổi lấy nó.
         const double mu = 0.08;   // % tệ hơn chấp nhận ~50% lúc khởi đầu — chưa tinh chỉnh, an toàn vì chỉ ảnh hưởng `current`, không ảnh hưởng `best`
         const double t0 = mu * static_cast<double>(std::max<long long>(1, initPieces)) / 0.6931471805599453;
         const double tEnd = 0.05;
 
+        // ĐÃ THỬ VÀ BÁC BỎ (2026-08-16): toán tử CHUYỂN QUÁN LIÊN TUYẾN
+        // (relocate) — nhấc một quán từ xe A sang xe B rồi dựng lại CẢ HAI tuyến
+        // bằng buildRouteFromSpotOrder (~4% thời gian một vòng lặp, so với ~93%
+        // của một lượt tháo-dựng đầy đủ), cạnh tranh với toán tử tháo qua đúng
+        // cơ chế trọng số thích ứng đang có.
+        //
+        // Lý lẽ rất vững và dựa trên số đo: lớp thay đổi liên tuyến ĐÃ chứng
+        // minh có giá trị (chỉ riêng việc cho phép tháo 2 xe cùng lượt — ruinMax
+        // sàn 2 — đã cho +4,9 phần/trận, t=5,53), mà hiện nó chỉ xảy ra NGẪU
+        // NHIÊN và ĐẮT. Vậy mà đo ra KHÔNG ĐƯỢC GÌ:
+        //     76 setup thật : +1,07 phần/trận (t=0,64) — vô nghĩa
+        //     arena 60 map  : -29 phần, trần điểm 90,81% -> 90,62%
+        // (Lần đo đầu còn dính lỗi cài đặt: chưa khoá quán X khỏi sổ kho nên xe
+        // A nhặt lại chính X trong bước gặt tham lam của buildRouteFromSpotOrder,
+        // biến phép chuyển thành phép rỗng. Sửa xong đo lại vẫn vô hiệu — nên
+        // kết luận không phải do lỗi đó.)
+        //
+        // Giả thuyết vì sao vô ích: pha 2b' (tái tổ hợp B&B trên hồ lộ trình) đã
+        // vét gần hết lợi ích của việc chia lại quán giữa các xe; và mọi tuyến
+        // đều kết thúc bằng một bước gặt tham lam nên tự "vá" lại phần bị lấy
+        // đi, làm phép chuyển gần như trung tính. Ghi lại để không thử lại.
+
+        const auto lnsStart = std::chrono::steady_clock::now();
         while (std::chrono::steady_clock::now() < lnsDeadline) {
+            ++lnsIterations;
+            // Mẫu số của bộ điều khiển phần-thời-gian-beam: tổng thời gian LNS
+            // đã trôi qua tính tới đầu vòng lặp này.
+            nsLnsSpent = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - lnsStart)
+                             .count();
             // Tháo: trộn 2 toán tử theo đúng khuyến nghị tài liệu ALNS cho bài
             // toán Team Orienteering (Ropke & Pisinger; Santini 2019 — xem
             // báo cáo cùng phiên) — "random removal" (khám phá đều khắp) trộn
@@ -798,9 +866,35 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                                 agentProtectFuture(team.agents[pi].fuel),
                                 agentDeadline,
                             reservePtr()};
-                RouteResult route = beamSearchPatrol(ctx, team.agents[pi], ledger, opts);
+                // Beam là toán tử ĐẮT NHẤT (đo thật: 93% thời gian mỗi vòng
+                // lặp, ba toán tử còn lại cộng lại chỉ ~5%), nên bỏ bớt beam làm
+                // vòng lặp rẻ đi cả chục lần và tổng số vòng tăng vọt.
+                //
+                // NHƯNG "bỏ bớt bao nhiêu" KHÔNG được là một con số cố định.
+                // Đo thật (m-2161, 10 seed, âm 10/10, trung bình -10,2 phần):
+                // ở bản đồ ÍT QUÁN TRÊN MỖI XE (26 quán/7 xe = 3,7) tuyến rất
+                // ngắn nên beam vốn đã RẺ SẴN — cắt nó đi chỉ mất chất lượng mà
+                // gần như không đổi lấy thêm vòng lặp nào. Ngược lại ở bản đồ
+                // nhiều quán trên mỗi xe (32 quán/4 xe = 8,0) beam đắt gấp bội
+                // và cắt bớt là lời to (+23,8 phần/trận).
+                //
+                // Vậy điều khiển theo THỜI GIAN THẬT beam đang ăn, chứ không
+                // theo số lần chạy: giữ phần thời gian của beam quanh
+                // `lnsBeamTimeShare`. Nơi beam đắt nó tự chạy thưa; nơi beam rẻ
+                // nó tự chạy dày. Không cần biết trước bản đồ thuộc loại nào,
+                // và tự đúng cho cả cấu hình chưa từng gặp.
+                const bool runBeam = opts.lnsBeamTimeShare >= 100 ||
+                                     nsBeamSpent * 100 <= nsLnsSpent * opts.lnsBeamTimeShare;
+                const auto tBeamStart = std::chrono::steady_clock::now();
+                RouteResult route;
+                if (runBeam) route = beamSearchPatrol(ctx, team.agents[pi], ledger, opts);
+                const auto tBeamEnd = std::chrono::steady_clock::now();
+                if (runBeam)
+                    nsBeamSpent +=
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(tBeamEnd - tBeamStart)
+                            .count();
                 RouteResult harvested = harvestTour(ctx, team.agents[pi], ledger, opts);
-                if (harvested.score > route.score) route = harvested;
+                if (!runBeam || harvested.score > route.score) route = harvested;
                 // Tháo-theo-đoạn kiểu SISRs: giữ 1 phần đầu tuyến CŨ của xe này
                 // (nếu nó từng có lộ trình), chỉ lập lại phần đuôi — rẻ hơn
                 // beam/harvest ở trên (không dò lại phần đã biết tốt), nên góp
@@ -964,6 +1058,7 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
 
     // ---- 3. Ghép kế hoạch, đệm Wait cho tròn ngày (luật: kế hoạch phủ đủ số bước) ----
     DayPlan plan;
+    plan.lnsIterations = lnsIterations;
     plan.actions.resize(team.agents.size());
     for (size_t ai = 0; ai < team.agents.size(); ++ai) {
         if (team.agents[ai].type == hexsim::VehicleType::Patrol && ai < best.routes.size()) {
