@@ -1,12 +1,15 @@
-// Client thi đấu HEXUDON — nói chuyện với máy chủ BTC qua HTTP (dùng curl.exe
-// có sẵn trên máy, không cần thư viện ngoài), hoặc chạy khô từ file để kiểm tra
-// trước khi có tài khoản.
+// Client thi đấu HEXUDON. Hai transport, chọn bằng `--transport`:
+//   ws   (mặc định) máy chủ ĐẨY state qua WebSocket — tự viết trong include/ws.hpp
+//                   và include/tls.hpp, không thư viện ngoài
+//   http            bot thăm dò `/state` qua curl.exe có sẵn trên máy
+// Hoặc chạy khô từ file để kiểm tra mà không cần máy chủ.
 //
 //   Thi thật:   client.exe MATCH_ID [tuỳ chọn]
 //   Chạy khô:   client.exe --dry-run FILE [tuỳ chọn]
 //               (FILE: JSON mỗi dòng — dòng đầu setup, các dòng sau state từng ngày)
 //
 // Tuỳ chọn (mặc định đọc .env: HEXUDON_TOKEN, HEXUDON_BASE_URL):
+//   --transport T         ws (mặc định) hoặc http
 //   --base-url URL        máy chủ, ví dụ https://procon.example.vn
 //   --token TOKEN         token của đội
 //   --api-prefix P        mặc định /api/v1/matches — đổi nếu tài liệu API khác
@@ -39,6 +42,7 @@
 #include <vector>
 
 #include "../include/wire.hpp"
+#include "../include/ws.hpp"
 
 #ifdef _WIN32
 #define POPEN _popen
@@ -57,6 +61,9 @@ struct Config {
     std::string token;
     std::string apiPrefix = "/api/v1/matches";
     std::string logFile;
+    // "ws" = uu tien WebSocket (mac dinh; chi lui ve HTTP khi CHUA vao tran);
+    // "http" = ep dung HTTP polling nhu cu.
+    std::string transport = "ws";
     // Trần TRÊN cho ngân sách lập kế hoạch mỗi ngày — chỉ là chốt chặn an toàn
     // (đề phòng server gửi endsAt bất thường), KHÔNG phải mốc mục tiêu. Ngân
     // sách THẬT SỰ dùng luôn là `leftMs` (xem vòng lặp ngày trong runLive:
@@ -140,6 +147,12 @@ struct HttpResponse {
     int status = 0;  // 0 = lỗi mạng/curl
     json::Value body;
     std::string raw;
+    // Mốc (đồng hồ local) NGAY TRƯỚC khi gói tin thật sự rời máy, tức SAU khi
+    // đã ngủ đủ `pollMs`, và mốc lúc phản hồi về. Cần cho hiệu chỉnh đồng hồ:
+    // `response_ms` của server đo từ lúc NÓ NHẬN, nên muốn quy về đồng hồ mình
+    // thì phải biết gói tin rời máy lúc nào và mất bao lâu để tới.
+    long long sentAtMs = 0;
+    long long recvAtMs = 0;
 };
 
 class HttpClient {
@@ -181,12 +194,16 @@ private:
         cmd << " -w \"\\n__STATUS__:%{http_code}\" \"" << url << "\" 2>&1";
 
         HttpResponse response;
+        // ĐO Ở ĐÂY, không phải ở nơi gọi: mốc này nằm SAU khoản ngủ `pollMs`
+        // phía trên, nên nó là lúc gói tin thật sự bắt đầu đi.
+        response.sentAtMs = nowMs();
         FILE* pipe = POPEN(cmd.str().c_str(), "r");
-        if (!pipe) return response;
+        if (!pipe) { response.recvAtMs = nowMs(); return response; }
         char buffer[4096];
         std::string output;
         while (size_t n = std::fread(buffer, 1, sizeof(buffer), pipe)) output.append(buffer, n);
         PCLOSE(pipe);
+        response.recvAtMs = nowMs();
 
         size_t marker = output.rfind("\n__STATUS__:");
         if (marker == std::string::npos) {
@@ -336,7 +353,9 @@ struct Bot {
 
     // Trả (payload, plan) cho một ngày; payload luôn hợp lệ (fallback đứng yên).
     std::pair<json::Value, hexplanner::DayPlan> planDay(const hexwire::DayState& state,
-                                                        int budgetMs) {
+                                                        int budgetMs,
+                                                        const hexplanner::DayIncumbent* khoiDau = nullptr,
+                                                        hexplanner::DayIncumbent* ghiRa = nullptr) {
         // Mirror bắt kịp ngày server đang hỏi (bỏ lỡ ngày nào thì kho/loại của
         // ngày đó coi như không thu — không đoán mò).
         while (mirror.currentDay < state.day) mirror.startDay();
@@ -363,7 +382,7 @@ struct Bot {
         hexplanner::PlannerOptions opts = hexplanner::deriveOptions(
             mirror.grid, mirror.stepsPerDay, mirror.fuelCapacity, patrolCount);
         opts.timeBudgetMs = budgetMs;
-        auto plan = hexplanner::planTeamDay(mirror, 0, opts);
+        auto plan = hexplanner::planTeamDay(mirror, 0, opts, khoiDau, ghiRa);
 
         int stepsToday = mirror.stepsPerDay[mirror.currentDay];
         auto payload =
@@ -374,6 +393,59 @@ struct Bot {
             return {hexwire::allWaitPlan(state.agents.size(), stepsToday), plan};
         }
         return {*payload, plan};
+    }
+
+    // ---- LẬP TRƯỚC KẾ HOẠCH NGÀY 0, TRONG CỬA SỔ TRƯỚC TRẬN ----
+    //
+    // Thể lệ mục 8 nói rõ trạng thái đầu Ngày 1 KHÔNG có gì phải chờ server báo:
+    // tác nhân ở đúng vị trí cấu hình, nhiên liệu đầy, mọi đường thông thoáng,
+    // kho đầy. Code cũng đã cài đúng vậy: `applyRoadStateForDay` đặt mọi ô đường
+    // về Clear khi `currentDay == 0`, và `startDay` nạp đầy nhiên liệu xe tuần
+    // tra. Nên `mirror` sau ĐÚNG MỘT lượt `startDay()` CHÍNH LÀ trạng thái ngày
+    // 0 — suy được từ setup + đội hình ta vừa chọn, không cần hỏi ai.
+    //
+    // VÌ SAO CẦN (đo trên 34 trận thật, 2026-08-20):
+    //   - Trận daySeconds=1: ngày 0 chỉ kịp MỘT bản nộp, 14/14 trận. Ba lượt gọi
+    //     HTTP nối tiếp (mỗi lượt chiếm trọn một khe >= pollMs=250) nuốt 730ms
+    //     của một ngày dài 1000ms, còn ~260ms để lập kế hoạch.
+    //   - Trận daySeconds>=3: ngày 0 kịp HAI bản nộp, 13/13 trận. Không có bệnh.
+    //   Hậu quả ở nhóm 1 giây: ngày 0 thành xổ số — 9/14 trận được 93-118 phần,
+    //   5/14 trận được 8-33 phần (m-3366: 8, m-3395: 14, m-3512: 22, m-3633: 30,
+    //   m-3364: 33) trong khi các ngày sau đều 103-124.
+    //   Mất ngày 0 = mất ~7 điểm tiêu chí #2 = mất trận: đối thủ mạnh nhất nhóm
+    //   này rất ổn định ở 316-317, còn ta 313 khi hụt ngày 0 và 319-320 khi
+    //   không hụt. Đúng ranh giới thắng thua, không phải chuyện làm đẹp.
+    //
+    // KHÁC HẲN hai bản sửa ngày 0 ĐÃ THỬ VÀ HOÀN TÁC (bỏ lượt gọi /start; nới
+    // quickBudget lên 300ms — chú thích đầy đủ ở runLive): cả hai giành thời gian
+    // BÊN TRONG trận nên làm lệch nhịp của cả 9 ngày còn lại, và trận thật cho
+    // 268/320/193 điểm. Bản này KHÔNG dịch một mốc nào của vòng lặp ngày — nó chỉ
+    // dùng thời gian TRƯỚC khi server bấm giờ, vốn đang ngồi không.
+    bool precomputeDay0(hexplanner::DayIncumbent& ghiRa, int budgetMs) {
+        // Bản SAO: server còn có thể bác đội hình (E_STALE_DAY) và bắt ta dùng
+        // toàn xe tuần tra, nên không được đụng vào `mirror` thật ở đây.
+        hexsim::Match m = mirror;
+        if (m.currentDay < 0) m.startDay();
+        if (m.currentDay != 0) return false;
+
+        int patrolCount = 0;
+        for (auto k : kinds)
+            if (k == hexsim::VehicleType::Patrol) ++patrolCount;
+        hexplanner::PlannerOptions opts = hexplanner::deriveOptions(
+            m.grid, m.stepsPerDay, m.fuelCapacity, patrolCount);
+        opts.timeBudgetMs = budgetMs;
+
+        auto plan = hexplanner::planTeamDay(m, 0, opts, nullptr, &ghiRa);
+        const bool ok = plan.valid && ghiRa.day == 0 && !ghiRa.routes.empty() &&
+                        ghiRa.routes.size() == m.teams[0].agents.size();
+        logger.log("precompute_day0",
+                   json::Value(json::Object{
+                       {"budget_ms", json::Value(budgetMs)},
+                       {"valid", json::Value(plan.valid)},
+                       {"planned_pieces", json::Value(plan.plannedPieces)},
+                       {"routes", json::Value(static_cast<int>(ghiRa.routes.size()))},
+                       {"usable", json::Value(ok)}}));
+        return ok;
     }
 
     // Sau khi nộp thành công: mô phỏng ngày trong mirror để theo dõi kho/loại
@@ -391,6 +463,487 @@ struct Bot {
                        {"note", json::Value(plan.note)}}));
     }
 };
+
+// ---- ĐƯỜNG CHẠY WEBSOCKET ----
+//
+// Lý do chọn WS ghi ở đầu include/ws.hpp, không chép lại ở đây. Điều cần biết
+// khi đọc hàm này: hạn ngày đo bằng THỜI GIAN TRÔI QUA kể từ lúc khung tới, chứ
+// không bằng mốc tuyệt đối nào — nên không có đồng hồ nào để mà lệch, và cả bộ
+// máy hiệu chỉnh của đường HTTP (`calibDayStartMs`, `endsAt`, `nextDayStartMs`)
+// đều không cần ở đây.
+//
+// Mốc đó chính xác tới đâu, đo trên chính log: khung `day_state` tới tay bot khi
+// ngày mới chạy được 9-57ms (m-3719, m-4068), so với 192-608ms của HTTP vốn phải
+// chờ hết một nhịp thăm dò.
+//
+// Thời gian dùng được mỗi ngày, trận ngày 1 giây, bản nộp cuối rơi vào:
+//   WS   m-4068: 848-893ms, trung bình 868
+//   HTTP m-3676: 734-783ms, trung bình 753  |  m-3679: trung bình 761
+// Chênh ~110ms/ngày, và WS đều tay hơn hẳn. (Bản đầu của chú thích này ghi
+// "HTTP ~440ms, WS ~940ms" — cả hai đều SAI và chưa từng đo. Đã thay bằng số thật.)
+//
+// GIỮ NGUYÊN chiến lược nộp bài (bản nhanh rồi bản cải thiện) — đổi ĐÚNG MỘT
+// thứ là transport, để nếu kết quả đổi thì biết chắc do đâu.
+//
+// ĐƯỜNG LUI CHỈ CÓ TRƯỚC KHI VÀO TRẬN, KHÔNG CÓ GIỮA TRẬN.
+//
+// Trả 0 khi trận đã chơi TRỌN (nhận được standings, hoặc đã nộp xong ngày cuối);
+// khác 0 khi hỏng. `daVaoTran` bật ngay khi nhận khung `day_state` đầu tiên.
+//
+// Vì sao chia đúng ở mốc đó — hai tình huống hỏng có giá khác hẳn nhau:
+//
+//   CHƯA vào trận (bắt tay hỏng, máy chủ không đáp sau đội hình): chưa đánh ngày
+//   nào, nên lui về HTTP là chạy lại từ đầu một cách sạch sẽ. Đã cứu 8 trận thật
+//   (6 `ws_lui_ve_http` + 2 `ws_connect_failed`). Giữ.
+//
+//   ĐANG đánh dở: `runLive` dựng `Bot` MỚI nên nó chạy lại `precomputeDay0`
+//   (tiêu tới 3000ms giữa lúc đang thi đấu — trận ngày 1 giây là mất 3 ngày) và
+//   nộp lại `/assignment` (tài liệu ghi loại agent "cố định cả trận", mà
+//   `chooseKinds` không tất định nên có thể ra đội hình khác). Chữa một sự cố
+//   chưa từng xảy ra bằng hai tác dụng phụ chắc chắn xảy ra. Bỏ.
+//
+// Muốn chạy HTTP từ đầu thì gọi thẳng `--transport http`.
+int runLiveWs(Config config, Logger& logger, bool* daVaoTran) {
+    *daVaoTran = false;
+    bool xongTran = false;
+    // Tách host từ baseUrl (dạng https://host hoặc http://host).
+    std::string host = config.baseUrl;
+    // CỔNG PHẢI SUY TỪ LƯỢC ĐỒ, không mặc định 80.
+    //
+    // Bug thật (m-3700): mặc định 80 rồi vẫn bắt tay TLS -> Schannel đọc phải
+    // dữ liệu HTTP trần và trả SEC_E_INVALID_TOKEN (0x80090308). Nhìn thì
+    // tưởng "máy chủ không hỗ trợ TLS 1.3", thật ra chỉ là gõ nhầm cổng.
+    // Lớp TLS hoàn toàn bình thường: probe tới đúng máy chủ đó ở cổng 443 nhận
+    // được HTTP/1.1 200 OK.
+    const bool baoMat = host.rfind("https://", 0) == 0 || host.rfind("wss://", 0) == 0;
+    const size_t sep = host.find("://");
+    if (sep != std::string::npos) host = host.substr(sep + 3);
+    while (!host.empty() && host.back() == '/') host.pop_back();
+    std::string port = baoMat ? "443" : "80";
+    const size_t colon = host.find(':');
+    if (colon != std::string::npos) { port = host.substr(colon + 1); host = host.substr(0, colon); }
+
+    const std::string path = "/ws/v1/matches/" + config.matchId + "?token=" + config.token;
+
+    hexws::WebSocket ws;
+    std::string err;
+    // PHẢI kèm `Authorization: Bearer` — token trong query đủ để BẮT TAY, nhưng
+    // không đủ để máy chủ xử lý các khung sau đó.
+    //
+    // Đo được (m-3702 so với bộ dò Python trên m-3703, cùng máy chủ, cùng khung
+    // `[0,0,0,0,1,0,0,0]` mảng trần):
+    //   C++ KHÔNG có header: bắt tay OK, nhận `setup` OK, gửi đội hình
+    //                        -> IM LẶNG 265 giây, trận không bao giờ bắt đầu
+    //   Python CÓ header   : bắt tay OK, gửi đội hình
+    //                        -> `action_result valid=true` sau 8ms, rồi `day_state` ngay
+    // Nên định dạng khung vốn đã đúng từ đầu; thứ thiếu là header xác thực.
+    // `User-Agent` cũng phải có: so byte-với-byte yêu cầu bắt tay của bộ dò
+    // Python (CHẠY ĐƯỢC trên máy chủ thật) với của ta (im lặng), hai bên chỉ
+    // khác đúng hai dòng — `User-Agent` và `Sec-WebSocket-Extensions`.
+    // Thêm dòng rẻ và vô hại trước; `permessage-deflate` thì chưa quảng cáo
+    // được vì ta chưa cài giải nén (quảng cáo mà không giải nén được thì đọc
+    // khung máy chủ sẽ hỏng).
+    const std::string headerXacThuc = "Authorization: Bearer " + config.token + "\r\n"
+                                      "User-Agent: hexudon-bot-cpp/1.0\r\n";
+    std::string headerPhanHoi;
+    if (!ws.connect(host, port, path, &err, baoMat, headerXacThuc, &headerPhanHoi)) {
+        logger.log("ws_connect_failed",
+                   json::Value(json::Object{{"reason", json::Value(err)},
+                                            {"header_phan_hoi", json::Value(headerPhanHoi)}}));
+        return 1;
+    }
+    logger.log("ws_connected",
+               json::Value(json::Object{{"host", json::Value(host)},
+                                        {"port", json::Value(port)},
+                                        {"header_phan_hoi", json::Value(headerPhanHoi)}}));
+
+    Bot bot(config, logger);
+    // Chỉ dùng cho `/result` ở CUỐI trận nếu máy chủ không đẩy standings. Không
+    // đụng gì tới vòng lặp ngày — đường WS vẫn tự chủ hoàn toàn khi đang thi đấu.
+    HttpClient http(config, logger);
+    bool coSetup = false;
+    bool daNhanSauDoiHinh = false;   // máy chủ đã đáp lại sau khi ta gửi đội hình chưa
+    int soLanGuiDoiHinh = 1;         // đã gửi lần đầu ngay sau `setup`
+    std::vector<bool> daNop;
+
+    // ---- SỔ THEO DÕI TỪNG NGÀY, để CỨU NGÀY khi máy chủ từ chối ----
+    //
+    // Đường HTTP biết ngay một bản nộp bị từ chối (mã trả về của `POST /actions`)
+    // nên nó nộp `allWaitPlan` cứu ngày. Qua WS thì `action_result` tới BẤT ĐỒNG
+    // BỘ, sau khi ta đã đi tiếp, nên phải ghi sổ mới biết ngày nào còn đang hở.
+    //
+    // Thể lệ mục "Định dạng kế hoạch": *submission không hợp lệ sẽ KHÔNG được áp
+    // dụng — đội đợi cả ngày*. Nên một ngày bị từ chối mà không cứu là mất trắng.
+    std::vector<int>  choDuyet;        // số bản đã gửi mà chưa nhận action_result
+    std::vector<bool> coBanDuocNhan;   // đã có ít nhất một bản được chấp nhận
+    std::vector<bool> daCuuNgay;       // đã gửi bản đứng-yên cứu ngày rồi
+    int ngayDangMo = -1;               // ngày mà cửa sổ nộp đang mở
+    int soXeHienTai = 0;
+    long long hanNgayDangMo = 0;       // hạn chót (đồng hồ local) của ngày đó
+    long long dayMsHienTai = 5000;     // để tính hạn chờ khung giữa hai ngày
+
+    hexplanner::DayIncumbent mocNgay0;
+    bool coMocNgay0 = false;
+    bool nhanKetQua = false;
+
+    while (true) {
+        std::string msg;
+        bool hetGio = false;
+        // PHẢI PHỦ CẢ TRƯỜNG HỢP "KẾT NỐI ĐƯỢC RỒI MỚI IM LẶNG".
+        //
+        // Bug thật (m-3702): WS bắt tay xong, nhận `setup`, gửi đội hình — rồi
+        // máy chủ im lặng 265 GIÂY, bot ngồi chờ tới hết trận, phải tự tay dừng.
+        // Gốc rễ hoá ra là `sendText` không gửi một byte nào khi chạy TLS, nhưng
+        // triệu chứng thì y hệt một máy chủ không đáp.
+        //
+        // Trước khi máy chủ đáp lần đầu: chờ ngắn rồi GỬI LẠI đội hình, tối đa
+        // 3 lần, rồi dừng hẳn với mã lỗi — mốc đo được là Python nhận
+        // `action_result` sau 8ms, nên im quá 1,5 giây là bất thường thật.
+        //
+        // Vì sao gửi lại thay vì đoán tiếp: đã loại được TẤT CẢ các giả thuyết
+        // khác bằng đo đạc — TLS đúng (nói chuyện được với nginx), bắt tay 101
+        // đúng, khung WS ta mã hoá đúng (máy chủ echo cục bộ nhận và trả về
+        // nguyên vẹn), định dạng mảng trần đúng (Python xác nhận trên máy chủ
+        // thật), header Authorization đã có. Khác biệt duy nhất còn lại là
+        // THỜI ĐIỂM: C++ đáp sau 2ms, Python sau 94ms. Nếu đó là một cuộc đua
+        // (máy chủ chưa sẵn sàng nhận khung ngay sau khi đẩy `setup`) thì gửi
+        // lại sẽ trúng, mà không cần biết chính xác ngưỡng là bao nhiêu.
+        // Thể lệ cho phép gửi lại trong thời hạn.
+        // BA GIAI ĐOẠN, BA HẠN CHỜ — vì ba giai đoạn có nhịp khác hẳn nhau:
+        //   - Chờ máy chủ đáp đội hình: mốc đo được là 8ms (bộ dò Python) và
+        //     130ms (m-3719). 1,5 giây đã rất rộng.
+        //   - Chờ trận mở: m-4065 chờ 33,6 giây, và tài liệu cho cửa sổ trước
+        //     trận tới 5 phút. Phải rộng tay, nếu không sẽ bỏ cuộc oan.
+        //   - Chờ ngày kế tiếp: máy chủ đẩy đều đặn mỗi `dayMs`, nên im quá vài
+        //     nhịp là hỏng thật, dừng sớm để log còn ghi lại được hiện trường.
+        int choMs;
+        if (!daNhanSauDoiHinh)
+            choMs = 1500;                     // chờ máy chủ đáp lại đội hình
+        else if (ngayDangMo < 0)
+            choMs = 600000;                   // chờ trận mở — rộng tay, 10 phút
+        else
+            choMs = static_cast<int>(         // chờ ngày kế tiếp — theo nhịp ngày
+                std::clamp<long long>(dayMsHienTai * 5, 60000, 300000));
+        int opKhung = -1;
+        if (!ws.recvText(&msg, choMs, &hetGio, &opKhung)) {
+            if (!daNhanSauDoiHinh && hetGio && coSetup && soLanGuiDoiHinh < 3) {
+                ++soLanGuiDoiHinh;
+                auto lai = hexwire::encodeAssignment(bot.kinds);
+                logger.log("ws_gui_lai_doi_hinh",
+                           json::Value(json::Object{{"lan", json::Value(soLanGuiDoiHinh)}}));
+                if (!ws.sendText(lai.dump()))
+                    logger.log("ws_gui_that_bai", json::Value(json::Object{{"khung", json::Value("doi hinh (gui lai)")}}));
+                continue;
+            }
+            if (!daNhanSauDoiHinh) {
+                logger.log("ws_im_lang_sau_doi_hinh",
+                           json::Value(json::Object{
+                               {"cho_ms", json::Value(choMs)},
+                               {"so_lan_gui", json::Value(soLanGuiDoiHinh)},
+                               {"note", json::Value("may chu khong dap sau doi hinh -> dung")}}));
+                ws.close();
+                return 1;
+            }
+            // Hết giờ chờ khung. Nếu đã vào trận thì dừng hẳn tại đây (không
+            // tiếp quản bằng HTTP); nếu chưa thì `main` chạy lại từ đầu bằng
+            // HTTP. Log ghi đủ `cho_ms` và `ngay_dang_mo` để biết đứt ở đâu.
+            logger.log("ws_ket_thuc", json::Value(json::Object{
+                                          {"het_gio", json::Value(hetGio)},
+                                          {"cho_ms", json::Value(choMs)},
+                                          {"ngay_dang_mo", json::Value(ngayDangMo)},
+                                          {"con_mo", json::Value(ws.isOpen())}}));
+            break;
+        }
+        bool ok = false;
+        json::Value v = json::tryParse(msg, &ok);
+        if (!ok || !v.isObject()) {
+            logger.log("ws_khung_la",
+                       json::Value(json::Object{{"opcode", json::Value(opKhung)},
+                                                {"so_byte", json::Value(static_cast<int>(msg.size()))},
+                                                {"raw", json::Value(msg.substr(0, 300))}}));
+            continue;
+        }
+        // Tài liệu: "Message KHÔNG có trường `type` — phân biệt theo trường có mặt."
+        const json::Value& body = unwrap(v, "map");
+
+        // (1) setup
+        if (!coSetup && (body.contains("map") || body.contains("daySteps"))) {
+            logger.log("input_setup", body);
+            if (!bot.init(body)) return 1;
+            coSetup = true;
+            const size_t soNgay = bot.setup.daySteps.size();
+            daNop.assign(soNgay, false);
+            choDuyet.assign(soNgay, 0);
+            coBanDuocNhan.assign(soNgay, false);
+            daCuuNgay.assign(soNgay, false);
+            if (!bot.setup.daySeconds.empty())
+                dayMsHienTai = bot.setup.daySeconds[0] * 1000LL;
+
+            // LẬP TRƯỚC KẾ HOẠCH NGÀY 0 — cùng lý do và ĐÚNG CÙNG VỊ TRÍ như
+            // đường HTTP: máy chủ chờ ta nộp đội hình rồi mới bấm giờ, nên đây là
+            // khoảng rảnh duy nhất. Xem `Bot::precomputeDay0` để biết số liệu 34
+            // trận thật và vì sao trạng thái ngày 0 suy được hoàn toàn từ setup.
+            //
+            // PHẢI đặt TRƯỚC lượt gửi đội hình, không phải sau. Đo trên m-4068:
+            // state ngày 0 tới chỉ 0,1 giây sau khi máy chủ xác nhận đội hình —
+            // lập trước ở đó thì 3000ms này ăn thẳng vào ngày 0 (trận 1 giây là
+            // mất trắng ba ngày). Đặt trước thì nó chỉ chiếm thời gian máy chủ
+            // vốn đang ngồi chờ ta.
+            //
+            // Khoản trễ này cũng vô tình có lợi cho cuộc đua đã thấy ở m-3702:
+            // máy chủ vừa đẩy `setup` xong có thể chưa sẵn sàng nhận khung, và
+            // 3000ms thì rộng hơn hẳn khoản nghỉ 100ms bên dưới.
+            const int dayMsSetup =
+                bot.setup.daySeconds.empty() ? 0 : bot.setup.daySeconds[0] * 1000;
+            if (dayMsSetup > 0 && dayMsSetup <= 2000)
+                coMocNgay0 = bot.precomputeDay0(mocNgay0, std::min(3000, dayMsSetup * 3));
+
+            auto assignment = hexwire::encodeAssignment(bot.kinds);
+            logger.log("output_assignment", assignment);
+            // Nhịp nghỉ nhỏ: bot đáp được trong 2ms, nhưng máy chủ vừa đẩy
+            // `setup` xong có thể chưa sẵn sàng nhận. Bộ dò Python đáp sau 94ms
+            // và được chấp nhận ngay. 100ms là rẻ so với cả trận.
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (!ws.sendText(assignment.dump()))
+                logger.log("ws_gui_that_bai", json::Value(json::Object{{"khung", json::Value("doi hinh")}}));
+            continue;
+        }
+
+        // Máy chủ đã đáp sau đội hình -> hết giai đoạn bắt tay, chuyển sang hạn
+        // chờ dài của giai đoạn chờ trận mở.
+        if (coSetup && !daNhanSauDoiHinh) {
+            daNhanSauDoiHinh = true;
+            logger.log("ws_dung_duoc", json::Value(json::Object{
+                                           {"note", json::Value("may chu da dap sau doi hinh")}}));
+        }
+
+        // (3) kết quả cuối trận
+        const json::Value& res = unwrap(v, "standings");
+        if (res.contains("standings")) {
+            logger.log("match_result", res);
+            nhanKetQua = true;
+            xongTran = true;
+            break;
+        }
+
+        // (2) trạng thái ngày
+        const json::Value& st = unwrap(v, "agents");
+        if (st.contains("agents") && st.contains("day")) {
+            const long long khungToiLuc = nowMs();
+            auto state = hexwire::parseDayState(st);
+            if (!state || state->day < 0 ||
+                state->day >= static_cast<int>(daNop.size()) || daNop[state->day])
+                continue;
+            logger.log("input_day_state", st);
+
+            const int dayMs = state->day < static_cast<int>(bot.setup.daySeconds.size())
+                                  ? bot.setup.daySeconds[state->day] * 1000
+                                  : 5000;
+            // Lề chỉ còn phải che thời gian GỬI (đo thật ~15ms qua WS) cộng dự
+            // phòng — không phải che lệch đồng hồ như bên HTTP, vì ở đây ta đo
+            // thời gian TRÔI QUA trên chính máy mình.
+            const long long le = std::clamp<long long>(dayMs / 10, 80, 400);
+            auto conLai = [&]() { return dayMs - (nowMs() - khungToiLuc) - le; };
+
+            // Ghi sổ ngày đang mở: dùng cho hạn chờ khung và cho việc cứu ngày
+            // khi `action_result` báo bị từ chối (xử lý ở cuối vòng lặp).
+            // Từ khoảnh khắc này trở đi KHÔNG còn lui về HTTP nữa: ta đã đánh
+            // thật, nên tiếp quản giữa chừng đắt hơn là dừng hẳn.
+            *daVaoTran = true;
+            ngayDangMo = state->day;
+            soXeHienTai = static_cast<int>(state->agents.size());
+            dayMsHienTai = dayMs;
+            hanNgayDangMo = khungToiLuc + dayMs - le;
+
+            const int budget = static_cast<int>(
+                std::min<long long>(config.budgetMs, std::max<long long>(50, conLai())));
+
+            // NGÀY 0 khởi động từ kế hoạch đã lập sẵn TRƯỚC TRẬN thay vì lập lại
+            // từ đầu. Không nới một mili-giây ngân sách nào — chỉ đổi ĐIỂM XUẤT
+            // PHÁT. Nếu máy chủ bác đội hình thì `applyDayState` đồng bộ lại loại
+            // xe rồi `routeValidForAgent` loại thẳng nghiệm không còn hợp lệ, nên
+            // đường lui vẫn là hành vi cũ chứ không phải kế hoạch sai.
+            const bool dungMocNgay0 = coMocNgay0 && state->day == 0;
+            const hexplanner::DayIncumbent* khoiDauNgay = dungMocNgay0 ? &mocNgay0 : nullptr;
+
+            hexplanner::DayIncumbent moc;
+            const int quickBudget = std::min(200, budget);
+            auto [quickPayload, quickPlan] =
+                bot.planDay(*state, std::max(20, quickBudget), khoiDauNgay, &moc);
+            if (khoiDauNgay)
+                logger.log("warm_day0",
+                           json::Value(json::Object{
+                               {"pieces", json::Value(quickPlan.plannedPieces)},
+                               {"daily_brands", json::Value(quickPlan.plannedDailyBrands)},
+                               {"valid", json::Value(quickPlan.valid)}}));
+            logger.log("output_day_actions", quickPayload);
+            if (ws.sendText(quickPayload.dump()))
+                ++choDuyet[state->day];
+            else
+                logger.log("ws_gui_that_bai", json::Value(json::Object{{"khung", json::Value("ban nhanh")}}));
+
+            // MỌI NHÁNH BỎ BẢN CẢI THIỆN ĐỀU PHẢI ĐỂ LẠI DẤU VẾT.
+            //
+            // Bản đầu im lặng tuyệt đối ở đây, và đó đúng là thứ khiến m-4065 mất
+            // cả buổi mới truy ra: ngày 0 chỉ nộp một bản, không một dòng log nào
+            // nói vì sao. Ghi kèm `con_lai_ms` để lần sau nhìn một dòng là biết.
+            auto boBanCaiThien = [&](const char* lyDo, long long conMs) {
+                logger.log("ws_bo_ban_cai_thien",
+                           json::Value(json::Object{{"ngay", json::Value(state->day)},
+                                                    {"ly_do", json::Value(lyDo)},
+                                                    {"con_lai_ms", json::Value(conMs)},
+                                                    {"budget_ms", json::Value(budget)}}));
+            };
+
+            hexplanner::DayPlan plan = quickPlan;
+            const int realBudget = static_cast<int>(std::max<long long>(0, conLai()));
+            if (dungMocNgay0) {
+                // Giống hệt đường HTTP: bản lập trước đã tiêu 3000ms, chạy thêm
+                // lên trên nó đo được +0 phần / +0 loại (17 bản đồ x 3 hạt giống).
+                // Lượt nộp thêm thì không miễn phí — nó vào thẳng tiêu chí #4
+                // (tổng thời gian phản hồi), thứ đã làm thua m-4064.
+                boBanCaiThien("ngay 0 dung ke hoach lap truoc", conLai());
+            } else if (realBudget <= 50) {
+                boBanCaiThien("khong du gio", realBudget);
+            } else {
+                auto [payload2, finalPlan] = bot.planDay(*state, realBudget, &moc);
+                auto rank = [](const hexplanner::DayPlan& p) {
+                    return std::make_tuple(p.valid ? 1 : 0, p.plannedNewMatchBrands,
+                                           p.plannedDailyBrands, p.plannedPieces);
+                };
+                const long long conMs = conLai();
+                if (conMs <= 0) {
+                    boBanCaiThien("het gio sau khi tinh xong, giu ban nop som", conMs);
+                } else if (rank(finalPlan) < rank(quickPlan)) {
+                    boBanCaiThien("ban cai thien TE HON, giu ban nop som", conMs);
+                } else if (payload2.dump() == quickPayload.dump()) {
+                    // KHÔNG NỘP LẠI MỘT BẢN Y HỆT. Bug thật, thua m-4064: 5/10
+                    // ngày bản cải thiện trùng từng byte với bản nhanh mà vẫn
+                    // được gửi. Mỗi lần gửi lại đẩy `response_ms` của ngày đó từ
+                    // ~0,4s lên ~12,5s, và tiêu chí #4 tính theo bản nộp CUỐI.
+                    // Trận đó hoà tuyệt đối loại lẫn phần, thua đúng 4590ms —
+                    // trong khi bỏ 5 bản trùng này tiết kiệm 62549ms.
+                    boBanCaiThien("ban cai thien TRUNG HET voi ban nhanh", conMs);
+                } else {
+                    // Cùng chốt chặn như bên HTTP: kiểm ĐÚNG GÓI TIN sắp gửi.
+                    const int stepsToday = bot.setup.daySteps[state->day];
+                    std::vector<int> xeHong;
+                    std::string lyDo;
+                    json::Value guiDi = payload2;
+                    bool sach = hexwire::validateEncodedPlan(bot.mirror.grid, state->agents, guiDi,
+                                                             stepsToday, bot.mirror.fuelCapacity,
+                                                             &xeHong, &lyDo);
+                    if (!sach) {
+                        auto vaLai = finalPlan.actions;
+                        for (int ai : xeHong)
+                            if (ai >= 0 && static_cast<size_t>(ai) < vaLai.size())
+                                vaLai[ai] = static_cast<size_t>(ai) < quickPlan.actions.size()
+                                                ? quickPlan.actions[ai]
+                                                : std::vector<hexsim::Action>{};
+                        auto vaPayload = hexwire::encodeDayActions(bot.mirror.grid, state->agents,
+                                                                   vaLai, stepsToday);
+                        if (vaPayload &&
+                            hexwire::validateEncodedPlan(bot.mirror.grid, state->agents, *vaPayload,
+                                                         stepsToday, bot.mirror.fuelCapacity)) {
+                            guiDi = *vaPayload;
+                            finalPlan.actions = std::move(vaLai);
+                            sach = true;
+                        }
+                        logger.log("va_ban_cai_thien",
+                                   json::Value(json::Object{{"ly_do", json::Value(lyDo)},
+                                                            {"sach_sau_khi_va", json::Value(sach)}}));
+                    }
+                    if (sach) {
+                        logger.log("output_day_actions", guiDi);
+                        if (ws.sendText(guiDi.dump()))
+                            ++choDuyet[state->day];
+                        else
+                            logger.log("ws_gui_that_bai", json::Value(json::Object{{"khung", json::Value("ban cai thien")}}));
+                        plan = finalPlan;
+                    } else {
+                        // Vá xong vẫn hỏng: giữ bản nhanh đã nằm ở máy chủ.
+                        boBanCaiThien("va xong van khong hop le", conMs);
+                    }
+                }
+            }
+            daNop[state->day] = true;
+            bot.commitDay(plan);
+            continue;
+        }
+
+        // (4) còn lại: action_result (valid/reason/response_ms)
+        const json::Value& ar = unwrap(v, "valid");
+        const bool hopLe = !ar.contains("valid") || ar["valid"].asBool(true);
+        logger.log(hopLe ? "action_accepted" : "action_rejected",
+                   json::Value(json::Object{{"status", json::Value(200)}, {"body", ar}}));
+
+        // ---- CỨU NGÀY KHI MÁY CHỦ TỪ CHỐI ----
+        //
+        // Chỉ gửi bản đứng-yên khi HỘI ĐỦ bốn điều, vì gửi bừa còn tệ hơn không
+        // gửi — máy chủ lấy bản hợp lệ CUỐI CÙNG, nên một bản đứng-yên gửi nhầm
+        // lúc sẽ GHI ĐÈ lên kế hoạch tốt (đúng kiểu đã mất gần trọn một ngày ở
+        // m-2881):
+        //   1. mọi bản đã gửi cho ngày này đều đã có phản hồi  -> không còn hy
+        //      vọng nào đang bay
+        //   2. chưa bản nào của ngày này được chấp nhận
+        //   3. chưa cứu ngày này lần nào                       -> không lặp vô hạn
+        //   4. vẫn còn trong cửa sổ của chính ngày đó           -> không rơi sang
+        //      ngày sau và ghi đè kế hoạch ngày sau
+        //
+        // Khung `action_result` có mang trường `day`, nhưng máy chủ đánh số 1-BASED
+        // ở đó trong khi `day_state` là 0-based (đo trên m-4068: state ngày 0 ->
+        // ack "day": 1; m-4062: state ngày 9 -> ack "day": 10). Chấp nhận cả hai
+        // quy ước, và nếu ack KHÔNG khớp ngày đang mở thì BỎ QUA hẳn thay vì ghi
+        // nhầm sổ — thà lỡ một lần cứu còn hơn gửi bản đứng-yên đè lên kế hoạch
+        // tốt của ngày khác.
+        bool ackDungNgay = true;
+        if (ar["day"].isNumber() && ngayDangMo >= 0) {
+            const int d = static_cast<int>(ar["day"].asInt(-1));
+            ackDungNgay = (d == ngayDangMo || d - 1 == ngayDangMo);
+        }
+        if (ackDungNgay && ngayDangMo >= 0 && ngayDangMo < static_cast<int>(daNop.size())) {
+            if (choDuyet[ngayDangMo] > 0) --choDuyet[ngayDangMo];
+            if (hopLe) coBanDuocNhan[ngayDangMo] = true;
+            if (!hopLe && choDuyet[ngayDangMo] == 0 && !coBanDuocNhan[ngayDangMo] &&
+                !daCuuNgay[ngayDangMo] && soXeHienTai > 0 && nowMs() < hanNgayDangMo) {
+                auto cuu = hexwire::allWaitPlan(static_cast<size_t>(soXeHienTai),
+                                                bot.setup.daySteps[ngayDangMo]);
+                logger.log("ws_cuu_ngay",
+                           json::Value(json::Object{
+                               {"ngay", json::Value(ngayDangMo)},
+                               {"con_lai_ms", json::Value(hanNgayDangMo - nowMs())},
+                               {"note", json::Value("moi ban deu bi tu choi -> nop phuong an dung yen")}}));
+                if (ws.sendText(cuu.dump())) {
+                    daCuuNgay[ngayDangMo] = true;
+                    ++choDuyet[ngayDangMo];
+                } else {
+                    logger.log("ws_gui_that_bai",
+                               json::Value(json::Object{{"khung", json::Value("cuu ngay")}}));
+                }
+            }
+        }
+    }
+
+    ws.close();
+
+    // Đã nộp xong ngày cuối thì trận coi như chơi trọn, kể cả khi máy chủ chưa
+    // kịp đẩy `standings` — chỉ còn thiếu kết quả để ghi log. Hỏi `/result` qua
+    // HTTP đúng như đường HTTP vẫn làm, thay vì bỏ trống `match_result`.
+    if (!nhanKetQua && !daNop.empty() && daNop.back()) {
+        xongTran = true;
+        if (!config.baseUrl.empty() && !config.token.empty() && shellSafe(config.baseUrl) &&
+            shellSafe(config.token) && shellSafe(config.matchId) && shellSafe(config.apiPrefix)) {
+            for (int i = 0; i < 30; ++i) {
+                auto rr = http.get("/result");
+                if (rr.status == 200 && rr.body.isObject() && rr.body.size() > 0) {
+                    logger.log("match_result", rr.body);
+                    break;
+                }
+            }
+        }
+    }
+    return xongTran ? 0 : 1;
+}
 
 int runLive(Config config, Logger& logger) {
     if (config.baseUrl.empty() || config.token.empty()) {
@@ -423,12 +976,78 @@ int runLive(Config config, Logger& logger) {
     // lại tới khi được server xác nhận (chấp nhận HOẶC từ chối rõ ràng, không
     // phải 425); nếu bị từ chối vì trận đã bắt đầu thì đi tiếp với mặc định
     // toàn tuần tra (thể lệ mục 3: "Định dạng trả lời loại agent").
+    // Mốc hiệu chỉnh đồng hồ. Khai báo ở ĐÂY (không phải trong vòng lặp ngày) để
+    // hứng được mẫu hiệu chỉnh SỚM NHẤT — phản hồi của /assignment.
+    long long calibDayStartMs = -1;  // mốc bắt đầu (đồng hồ local) của ngày calibDay
+    int calibDay = -1;
+    long long worstOneWayMs = 0;  // độ trễ MỘT CHIỀU tệ nhất đã thấy (local -> server)
+    const int dayMsSetup =
+        bot.setup.daySeconds.empty() ? 0 : bot.setup.daySeconds[0] * 1000;
+
+    // Lập trước kế hoạch ngày 0 — xem Bot::precomputeDay0 để biết vì sao trạng
+    // thái ngày 0 suy được hoàn toàn từ setup, và số liệu 34 trận thật.
+    //
+    // ĐẶT Ở ĐÂY, TRƯỚC /assignment, LÀ BẮT BUỘC: server chờ ta nộp đội hình rồi
+    // mới bấm giờ (đo thật: state ngày 0 tới chỉ ~0,6s sau khi nộp), nên đây là
+    // khoảng duy nhất còn thời gian rảnh. Sau /assignment thì đã trong trận.
+    //
+    // CHỈ BẬT KHI dayMs <= 2000, và đây là ngưỡng ĐO ĐƯỢC chứ không phải đoán:
+    // 14/14 trận daySeconds=1 chỉ kịp một bản nộp ở ngày 0, còn 13/13 trận
+    // daySeconds>=3 kịp hai bản — nhóm ngày dài không có bệnh này, nên không
+    // đụng vào. Tính "không ảnh hưởng cấu hình khác" ở đây kiểm được bằng ĐỌC.
+    //
+    // Ngân sách 3x một ngày: cửa sổ trước trận cho tới 5 phút và ta đang dùng
+    // 16-69s trong đó, nên thêm ~3s là không đáng kể. CẢNH BÁO cho ai muốn nới:
+    // 227s ở đây từng làm MẤT TRẮNG ngày 0 (m-1482) — ngưỡng thật chưa ai đo.
+    hexplanner::DayIncumbent mocNgay0;
+    bool coMocNgay0 = false;
+    if (dayMsSetup > 0 && dayMsSetup <= 2000)
+        coMocNgay0 = bot.precomputeDay0(mocNgay0, std::min(3000, dayMsSetup * 3));
+
     auto assignment = hexwire::encodeAssignment(bot.kinds);
     logger.log("output_assignment", assignment);
     while (true) {
         auto ar = http.post("/assignment", assignment);
         logger.log("assignment_result", json::Value(json::Object{
                                             {"status", json::Value(ar.status)}, {"body", ar.body}}));
+        // HIỆU CHỈNH ĐỒNG HỒ NGAY TỪ ĐÂY.
+        //
+        // Phản hồi của /assignment ĐÃ MANG SẴN `day` và `response_ms` — đúng hai
+        // số cần để biết ngày đó bắt đầu lúc nào theo đồng hồ LOCAL. Trước đây
+        // client vứt chúng đi và chỉ hiệu chỉnh từ bản nộp NGÀY, nên ngày 0 luôn
+        // chạy mù: nó tính hạn nộp bằng `endsAt` (đơn vị GIÂY, theo đồng hồ
+        // SERVER) trừ đồng hồ local, và hai đồng hồ lệch nhau bao nhiêu thì sai
+        // bấy nhiêu.
+        //
+        // Bug thật, mất hai trận liên tiếp (m-3631 và m-3632, 2026-08-20): ngày 0
+        // bot tưởng còn nhiều giờ nên tiêu 2264ms cho một ngày dài 1000ms, TỤT
+        // LẠI SAU MÁY CHỦ HAI NGÀY và mất trắng ngày 1 lẫn ngày 2 -> 269 và 267
+        // điểm tiêu chí #2 trong khi đối thủ 317 và 315. Log ghi rõ
+        // `remain_ms = -2124` và `-2016`. Cùng code đó hôm trước chỉ lệch
+        // 528-731ms, nên mức thiệt hại phụ thuộc hoàn toàn vào độ lệch đồng hồ
+        // lúc đó — thứ ta không kiểm soát được, nhưng ĐO được.
+        //
+        // Bỏ điều kiện `dayMsSetup <= 2000` (2026-08-20): ngày dài cũng cần mẫu
+        // này, nếu không thì NGÀY 0 của trận dài vẫn chạy mù bằng `endsAt` và
+        // dính đúng m-3640 — mọi ngày sau mới được hiệu chỉnh từ bản nộp đầu
+        // tiên. Điều kiện `r <= dayMsSetup` bên dưới vẫn gác: mẫu vô lý thì bỏ.
+        if (dayMsSetup > 0 && ar.status >= 200 && ar.status < 300) {
+            const json::Value& src = unwrap(ar.body, "response_ms");
+            if (src["response_ms"].isNumber() && src["day"].isNumber()) {
+                long long r = src["response_ms"].asInt(-1);
+                int d = static_cast<int>(src["day"].asInt(-1));
+                if (r >= 0 && r <= dayMsSetup && d >= 0) {
+                    // Cùng phép hiệu chỉnh như trong vòng lặp ngày: mốc gửi lấy
+                    // SAU khoản ngủ pollMs, và bù nửa khứ hồi cho độ trễ mạng.
+                    // Xem chú thích đầy đủ ở đó (bug m-3680).
+                    const long long khuHoi = std::max<long long>(0, ar.recvAtMs - ar.sentAtMs);
+                    const long long motChieu = khuHoi / 2;
+                    calibDayStartMs = (ar.sentAtMs + motChieu) - r;
+                    calibDay = d;
+                    if (motChieu > worstOneWayMs) worstOneWayMs = motChieu;
+                }
+            }
+        }
         if (ar.status != 425) break;
     }
 
@@ -456,7 +1075,7 @@ int runLive(Config config, Logger& logger) {
     int lastDay = static_cast<int>(bot.setup.daySteps.size()) - 1;
     long long idleLoops = 0;
 
-    // ---- Hiệu chỉnh đồng hồ theo phản hồi SERVER (chỉ cho ngày NGẮN) ----
+    // ---- Hiệu chỉnh đồng hồ theo phản hồi SERVER ----
     //
     // VẤN ĐỀ: `endsAt` là mốc GIÂY của server, còn ta so bằng đồng hồ mili-giây
     // của máy mình. Đo trên 3 trận thật CÙNG CẤU HÌNH (daySeconds=1, 200
@@ -483,14 +1102,16 @@ int runLive(Config config, Logger& logger) {
     // Vì các ngày cách đều nhau đúng dayMs, một lần hiệu chỉnh là suy ra được
     // mốc của MỌI ngày sau.
     //
-    // CHỈ BẬT KHI dayMs <= 2000: với 58/73 trận đã lưu log (mọi trận
-    // daySeconds>=3) toàn bộ khối này bị bỏ qua, code chạy đúng nhánh cũ không
-    // khác một dòng nào — tính "không ảnh hưởng cấu hình khác" ở đây kiểm chứng
-    // được bằng ĐỌC, không cần đo. Ngày dài thì sai lệch vài trăm ms cũng chỉ là
-    // vài phần trăm ngân sách, còn lề 1200ms đã thừa sức che.
-    long long calibDayStartMs = -1;  // mốc bắt đầu (đồng hồ local) của ngày calibDay
-    int calibDay = -1;
-    long long worstOneWayMs = 0;  // độ trễ MỘT CHIỀU tệ nhất đã thấy (local -> server)
+    // BẬT CHO MỌI ĐỘ DÀI NGÀY (từ 2026-08-20). Bản đầu chỉ bật khi dayMs <= 2000;
+    // m-3640 cho thấy ngày dài cũng hỏng đúng như vậy khi đồng hồ trôi đủ xa —
+    // lý do đầy đủ ghi tại chỗ khai báo `calibrateClock` trong vòng lặp ngày.
+    //
+    // LƯU Ý phân biệt hai thứ TỪNG dùng chung một biến, nay tách hẳn:
+    //   - NGUỒN hạn chót  -> luôn ưu tiên mốc hiệu chỉnh (khối này)
+    //   - ĐỘ LỚN của lề   -> vẫn theo độ dài ngày; ngày >= 3s giữ nguyên 1200ms
+    //     ở nhánh CHƯA có mẫu hiệu chỉnh (xem coldMargin).
+    // (calibDayStartMs / calibDay / worstOneWayMs khai báo ở trên, ngay trước
+    //  lượt nộp /assignment — xem giải thích ở đó.)
 
     // Mốc (đồng hồ local) dự đoán cho ngày CHƯA nộp kế tiếp; -1 = chưa biết.
     // Dùng để NGỦ đúng tới ranh giới ngày thay vì thăm dò mù — xem chú thích
@@ -520,7 +1141,18 @@ int runLive(Config config, Logger& logger) {
         // đệm này.
         if (nextDayStartMs > 0) {
             long long waitMs = nextDayStartMs + 50 - nowMs();
-            if (waitMs > 0 && waitMs < 60000)
+            // TRẦN NGỦ PHẢI THEO ĐỘ DÀI NGÀY, không phải hằng số 60000ms.
+            //
+            // 60 giây trên trận daySeconds=1 là SÁU MƯƠI NGÀY thi đấu — cận trên
+            // đó không bảo vệ được gì. Nếu mốc hiệu chỉnh có lúc nào sai (mẫu
+            // response_ms lạ, server đổi nhịp), bot có thể ngủ xuyên qua cả trận
+            // mà không có gì chặn. Một ngày là trần đúng: quá một ngày nghĩa là
+            // dự đoán đã sai, và lúc đó thăm dò mù còn hơn ngủ tiếp.
+            const long long tranNgu =
+                bot.setup.daySeconds.empty()
+                    ? 60000
+                    : std::max<long long>(1000, bot.setup.daySeconds[0] * 1000LL);
+            if (waitMs > 0 && waitMs < tranNgu)
                 std::this_thread::sleep_for(std::chrono::milliseconds(waitMs));
             nextDayStartMs = -1;
         }
@@ -567,10 +1199,43 @@ int runLive(Config config, Logger& logger) {
                         : 5000;
                 const long long margin = std::clamp<long long>(dayMs / 2, 400, 1200);
 
-                // Cổng DUY NHẤT của toàn bộ cơ chế hiệu chỉnh đồng hồ. dayMs
-                // <= 2000 tức daySeconds <= 2; mọi trận daySeconds >= 3 (58/73
-                // trận đã lưu log) đi thẳng nhánh cũ bên dưới.
-                const bool calibrateClock = dayMs <= 2000;
+                // Hiệu chỉnh đồng hồ: BẬT CHO MỌI ĐỘ DÀI NGÀY.
+                //
+                // Trước 2026-08-20 khối này bị khoá bằng `dayMs <= 2000`, với lý
+                // lẽ "ngày dài thì sai lệch vài trăm ms chỉ là vài phần trăm ngân
+                // sách, lề 1200ms đã thừa sức che". Lý lẽ đó SAI hai chỗ:
+                //   (a) Coi sai số là TỈ LỆ. Vượt ranh giới ngày là hỏng NHỊ
+                //       PHÂN — muộn 1ms cũng mất trọn bản nộp, ngày dài hay ngắn
+                //       không làm dịu điều đó.
+                //   (b) Biến một QUAN SÁT thành một BẢO ĐẢM. "Vài trăm ms" là độ
+                //       lệch đồng hồ đo được lúc đó (12-18/08: 0-1476ms). Nhưng
+                //       độ lệch là tính chất của CÁI MÁY, không phải của giao
+                //       thức, và không có gì chặn trên nó.
+                //
+                // BUG THẬT, mất trắng một trận (m-3640, 2026-08-20, daySeconds=5):
+                // máy chạy Local CMOS Clock chưa từng đồng bộ NTP, đo bằng w32tm
+                // thì chậm 2,70s; cộng phần `endsAt` bị cắt cụt xuống giây tròn
+                // (-0,74s) thành bot tin thừa 1,96s > lề 1200ms. Hậu quả: 10/10
+                // ngày bản cải thiện nộp muộn 254-502ms, rơi sang cửa sổ ngày kế
+                // tiếp, bị kiểm với vị trí xe của ngày MỚI -> E_NOT_ADJACENT /
+                // E_STEP_OVERFLOW -> 8/20 bản bị loại. Server giữ lại bản nhanh
+                // 200ms, mà bản 200ms trên bản đồ đó lập được 0 phần: 6/10 ngày
+                // trắng tay, tiêu chí #2 được 116 so với đối thủ 234, hạng 4.
+                // Phát lại đúng trạng thái đó với ngân sách thật cho 298 phần so
+                // với 89 phần — planner không hề sai, nó chỉ không được nộp.
+                //
+                // ĐÂY LÀ LẦN THỨ HAI cùng một bug: m-1486 (06/08) cũng trượt 2
+                // ngày -> E_NOT_ADJACENT -> hạng bét, và khi đó chữa bằng cách
+                // nới lề 500 -> 1200ms. Nới lề là kê cao chân giường; hiệu chỉnh
+                // đồng hồ mới là chống lụt (xem giải thích ở deadlineLocalMs).
+                //
+                // Bằng chứng cơ chế này đúng: 19/08 đồng hồ lệch 1,9-2,7s, nhóm
+                // daySeconds=1 (đã bật) thắng 5/5 và KỊCH TRẦN 320/320 cả 5 trận,
+                // 0 bản bị loại; nhóm daySeconds=5 (còn khoá) mất m-3640.
+                //
+                // GIỮ NGUYÊN lề lạnh 1200ms cho ngày dài — xem coldMargin bên
+                // dưới. Chỉ đổi NGUỒN hạn chót, không đụng tới cái phao.
+                const bool calibrateClock = true;
 
                 // Hạn chót ngày theo đồng hồ LOCAL. Khi đã hiệu chỉnh được, suy
                 // ra mốc của ngày HIỆN TẠI từ mốc ngày đã đo (các ngày cách đều
@@ -605,11 +1270,21 @@ int runLive(Config config, Logger& logger) {
                 // một tỉ lệ của độ dài ngày. 250ms che trọn khứ hồi tệ nhất đã
                 // thấy, vẫn để lại ~270ms cho planner ở ca xấu nhất đo được.
                 //
-                // KHÔNG áp cho ngày dài: cổng `calibrateClock` (dayMs <= 2000)
-                // giữ nguyên lề cũ cho 58/73 trận daySeconds >= 3, nơi 1200ms đã
-                // được kiểm chứng bằng bug thật m-1486 và chiếm chưa tới 1/4
-                // ngày nên không bao giờ nuốt hết ngân sách.
-                const long long coldMargin = calibrateClock ? std::min<long long>(margin, 250) : margin;
+                // KHÔNG áp cho ngày dài: giữ nguyên lề cũ cho trận daySeconds >= 3,
+                // nơi 1200ms đã được kiểm chứng bằng bug thật m-1486 và chiếm chưa
+                // tới 1/4 ngày nên không bao giờ nuốt hết ngân sách.
+                //
+                // ĐIỀU KIỆN NÀY GẮN VÀO ĐỘ DÀI NGÀY, KHÔNG GẮN VÀO `calibrateClock`.
+                // Trước 2026-08-20 hai thứ dùng chung một biến, nên khi mở hiệu
+                // chỉnh đồng hồ cho ngày dài thì lề lạnh cũng tụt 1200 -> 250ms
+                // kèm theo — một thay đổi KHÁC HẲN, không có bằng chứng, và đúng
+                // vào nhánh nguy hiểm nhất (chưa có mẫu hiệu chỉnh thì hạn chót
+                // vẫn là `endsAt` không đáng tin). Tách ra để mỗi việc một điều
+                // kiện: đổi NGUỒN hạn chót là một chuyện, thu hẹp LỀ là chuyện
+                // khác và chỉ được làm khi hạn chót đã đáng tin (useMargin bên
+                // dưới đã lo đúng như vậy).
+                const long long coldMargin =
+                    dayMs <= 2000 ? std::min<long long>(margin, 250) : margin;
                 const long long useMargin =
                     (calibrateClock && calibDayStartMs >= 0) ? calibMargin : coldMargin;
 
@@ -628,7 +1303,6 @@ int runLive(Config config, Logger& logger) {
                 // server tự lấy bản cuối, không cần huỷ bản đầu.
                 auto submitOnce = [&](const json::Value& payload) {
                     logger.log("output_day_actions", payload);
-                    const long long sentAt = nowMs();
                     auto pr = http.post("/actions", payload);
                     bool ok = pr.status >= 200 && pr.status < 300 && !looksRejected(pr.body);
                     logger.log(ok ? "action_accepted" : "action_rejected",
@@ -643,13 +1317,37 @@ int runLive(Config config, Logger& logger) {
                         if (src["response_ms"].isNumber()) {
                             long long r = src["response_ms"].asInt(-1);
                             if (r >= 0 && r <= dayMs) {
-                                calibDayStartMs = sentAt - r;
+                                // BUG THẬT, mất 52 điểm (m-3680, hạng 4 dù 0 xe
+                                // cạn xăng và 0 bản bị từ chối).
+                                //
+                                // Công thức cũ `calibDayStartMs = sentAt - r`
+                                // sai HAI chỗ, cùng một chiều:
+                                //  (a) `sentAt` lấy TRƯỚC khi gọi post(), mà
+                                //      post() còn ngủ tới pollMs=250ms bên trong
+                                //      trước khi gói tin thật sự đi;
+                                //  (b) bỏ qua độ trễ mạng một chiều.
+                                // Cả hai đẩy mốc bắt đầu ngày SỚM hơn sự thật,
+                                // nên bot tin mọi ngày kết thúc sớm — cắt ngắn
+                                // giờ tính, bỏ bản nộp cải thiện, và (từ khi có
+                                // chốt chặn bỏ ngày) BỎ NHẦM cả ngày còn nhiều
+                                // giờ. Đo thật m-3680: bot tin ngày 7 còn 169ms
+                                // trong khi thật ra còn 658ms -> bỏ oan ngày 7
+                                // và 8, mất trắng hai ngày.
+                                //
+                                // Và `oneWay` cũ TỰ QUY CHIẾU:
+                                //   (sentAt - r + r) - sentAt == 0, luôn luôn.
+                                // Nên `worstOneWayMs` chưa bao giờ khác 0, và
+                                // mọi lề suy từ nó thành hằng số câm.
+                                //
+                                // Nay: mốc gửi lấy NGAY TRƯỚC curl (sau khi đã
+                                // ngủ đủ pollMs), và độ trễ một chiều ước lượng
+                                // bằng NỬA khứ hồi đo được.
+                                const long long khuHoi =
+                                    std::max<long long>(0, pr.recvAtMs - pr.sentAtMs);
+                                const long long motChieu = khuHoi / 2;
+                                calibDayStartMs = (pr.sentAtMs + motChieu) - r;
                                 calibDay = state->day;
-                                // Độ trễ MỘT CHIỀU: server nhận lúc
-                                // (dayStart + response_ms) theo đồng hồ local,
-                                // ta gửi lúc sentAt -> hiệu là thời gian đi.
-                                long long oneWay = (calibDayStartMs + r) - sentAt;
-                                if (oneWay > worstOneWayMs) worstOneWayMs = oneWay;
+                                if (motChieu > worstOneWayMs) worstOneWayMs = motChieu;
                             }
                         }
                     }
@@ -668,6 +1366,29 @@ int runLive(Config config, Logger& logger) {
                         calibDayStartMs + static_cast<long long>(state->day - calibDay + 1) * dayMs;
                 };
 
+                // ĐÃ THỬ VÀ HOÀN TÁC (2026-08-20): chốt chặn "không đủ giờ để
+                // giao bản nộp thì BỎ HẲN ngày này, giữ pha".
+                //
+                // Lý lẽ vẫn đúng và tôi giữ nguyên nhận định đó: nộp muộn tệ hơn
+                // không nộp — bỏ một ngày mất tối đa 32 điểm, còn nộp muộn làm
+                // lệch pha cả trận (m-3677 mất 5 ngày, 188 điểm).
+                //
+                // NHƯNG bản cài đặt HỎNG, vì nó đọc `deadlineLocalMs()` — mà mốc
+                // đó lúc ấy đang sai sẵn: `calibDayStartMs` tính bằng `sentAt - r`
+                // với `sentAt` lấy TRƯỚC khoản ngủ pollMs, nên sớm hơn sự thật
+                // 250-490ms. Chốt chặn vì thế khuếch đại cái sai thành mất ngày:
+                //   m-3680: bỏ ngày 7 khi bot tin còn 169ms, THẬT RA còn 658ms;
+                //           bỏ tiếp ngày 8 -> mất trắng 2 ngày, 52 điểm, trong
+                //           một trận có 0 xe cạn xăng và 0 bản bị từ chối.
+                //   m-3682: chỉ kịp bắt ngày 8, không cứu được gì.
+                // Hồ sơ: chưa cứu được trận nào, đã làm mất một trận.
+                //
+                // Bài học: một chốt chặn chỉ đáng tin bằng SỐ ĐO mà nó dựa vào.
+                // Công thức hiệu chỉnh nay đã sửa (bù khoản ngủ pollMs + nửa khứ
+                // hồi), nhưng chốt chặn này KHÔNG được đưa lại cho tới khi có bàn
+                // thử chạy được vòng lặp ngày ngoại tuyến — hiện chưa có gì kiểm
+                // được nó ngoài trận thật, mỗi trận một mẫu, môi trường nhiễu
+                // mạnh (độ trễ một chiều đo được dao động 5-215ms).
                 // Bản nộp AN TOÀN: 200ms là đủ, KHÔNG chia thêm cho 6. Chia 6
                 // là lỗi thứ hai của chuỗi trên: khi ngân sách đã tụt xuống
                 // 100ms thì 100/6 = 16 -> lập kế hoạch bằng 20 MILI GIÂY. Đo
@@ -692,9 +1413,65 @@ int runLive(Config config, Logger& logger) {
                 // 9 ngày còn lại chạy tốt. Đổi một khoản lợi nhỏ, chắc chắn ở
                 // ngày 0 (thỉnh thoảng 29 thay vì 32 loại) lấy rủi ro làm lệch
                 // nhịp cả trận là lỗ nặng. Giữ 200ms.
+                // ĐÃ THỬ VÀ HOÀN TÁC (2026-08-20, m-3635): ở ngày 0 đã có kế
+                // hoạch lập trước thì cắt ngân sách này xuống 20ms "để nộp sớm,
+                // lấy thêm lề an toàn". Lý lẽ nghe vững — chạy tiếp 200ms lên
+                // trên bản lập trước đo được ĐÚNG +0 phần / +0 loại (17 bản đồ ×
+                // 3 hạt giống), và ở 20ms nghiệm nạp ra y hệt. Nhưng ĐO TRÊN
+                // TRẬN THẬT thì KHÔNG ĐỔI GÌ, thậm chí nộp muộn hơn:
+                //   m-3634 (200ms): tính 182ms -> server nhận lúc 765/1000ms
+                //   m-3635 ( 20ms): tính  22ms -> server nhận lúc 808/1000ms
+                //
+                // LÝ DO: `HttpClient` tự chặn tối thiểu pollMs=250ms giữa hai
+                // lượt gọi. Vừa lấy trạng thái xong là PHẢI chờ đủ 250ms mới
+                // được POST. Nên mọi mili-giây lập kế hoạch dưới ~250ms đều
+                // MIỄN PHÍ — nó chạy chồng lên quãng chờ bắt buộc. Cắt xuống
+                // 20ms chỉ đổi 182ms tính toán lấy 228ms nằm ngủ.
+                //
+                // Hệ quả rộng hơn, đáng nhớ: nhịp mỗi ngày là
+                //   trạng thái -> +250ms -> nộp #1 -> +250ms -> nộp #2.
+                // Ngày 0 nhận trạng thái ở ~520ms (ba lượt gọi HTTP nối tiếp)
+                // nên nộp #1 rơi vào ~770ms và nộp #2 sẽ là ~1020ms > hạn.
+                // NGÀY 0 CHỈ ĐƯỢC MỘT BẢN NỘP LÀ DO CẤU TRÚC CỦA HTTP, không do
+                // thiếu tối ưu — đừng đi tìm cách nhét bản nộp thứ hai vào đó.
+                //
+                // GIỚI HẠN NÀY CHỈ THUỘC VỀ HTTP, đã kiểm: 15/15 trận ngày 1 giây
+                // chạy HTTP đều đúng 1 bản ở ngày 0, nhưng m-4068 chạy WS được 2
+                // bản (gửi ở +197ms). Vì WS không có nhịp `pollMs` nào để chờ.
+                // Đừng đem câu trên áp cho `runLiveWs`.
+                // Lề an toàn ~200ms cũng là hằng số của giao thức; muốn nới thì
+                // chỗ duy nhất còn lại là hạ pollMs 250 -> 200 (sàn thể lệ), và
+                // đó là thay đổi NHỊP TOÀN TRẬN nên phải đo riêng, rất thận
+                // trọng (xem hai lần hỏng ở chú thích ngay trên).
+                const bool dungMocNgay0 = coMocNgay0 && state->day == 0;
                 int quickBudget = std::min(200, budget);
                 auto quickStart = std::chrono::steady_clock::now();
-                auto [quickPayload, quickPlan] = bot.planDay(*state, std::max(20, quickBudget));
+                // Nghiệm bắc cầu giữa hai bản nộp trong CÙNG một ngày: bản hai
+                // chạy TIẾP từ bản một thay vì lập lại từ đầu. LNS là thuật toán
+                // anytime — lập lại từ đầu là vứt đi phần việc đã trả tiền.
+                hexplanner::DayIncumbent mocNgay;
+                // NGÀY 0 khởi động từ kế hoạch đã lập sẵn TRƯỚC TRẬN thay vì lập
+                // lại từ đầu trong ~260ms (xem Bot::precomputeDay0). Không nới
+                // một mili-giây nào của ngân sách ngày — chỉ đổi ĐIỂM XUẤT PHÁT.
+                // Nếu server bác đội hình và trả về loại xe khác, `applyDayState`
+                // đồng bộ lại loại xe rồi `routeValidForAgent` trong khối warm
+                // start loại thẳng nghiệm không còn hợp lệ, nên đường lui vẫn là
+                // hành vi cũ chứ không phải kế hoạch sai.
+                const hexplanner::DayIncumbent* khoiDauNgay =
+                    dungMocNgay0 ? &mocNgay0 : nullptr;
+                auto [quickPayload, quickPlan] =
+                    bot.planDay(*state, std::max(20, quickBudget), khoiDauNgay, &mocNgay);
+                // Để trận thật TỰ NÓI warm start có được nhận không, thay vì phải
+                // suy từ số phần. Nếu nghiệm lập trước bị `routeValidForAgent`
+                // loại (server bác đội hình, trạng thái lệch dự đoán) thì
+                // `pieces` ở đây rơi về mức cũ ~50 thay vì ~120 — nhìn một dòng
+                // log là biết, không phải dựng lại cả trận để đoán.
+                if (khoiDauNgay)
+                    logger.log("warm_day0",
+                               json::Value(json::Object{
+                                   {"pieces", json::Value(quickPlan.plannedPieces)},
+                                   {"daily_brands", json::Value(quickPlan.plannedDailyBrands)},
+                                   {"valid", json::Value(quickPlan.valid)}}));
                 bool quickOk = submitOnce(quickPayload);
                 if (!quickOk) {
                     auto fallback = hexwire::allWaitPlan(
@@ -711,8 +1488,15 @@ int runLive(Config config, Logger& logger) {
                 int realBudget = static_cast<int>(
                     std::max<long long>(0, budget - quickElapsedMs));
                 hexplanner::DayPlan plan = quickPlan;
-                if (realBudget > 50) {
-                    auto [payload, finalPlan] = bot.planDay(*state, realBudget);
+                // KHÔNG nộp bản cải thiện ở ngày 0 khi đã dùng kế hoạch lập trước.
+                // Bản lập trước đã tiêu 3000ms; chạy thêm ~400ms nữa lên trên nó
+                // đo được +0 phần / +0 loại (17 bản đồ × 3 hạt giống). Lượt nộp
+                // thêm thì KHÔNG miễn phí — nó chiếm trọn một khe >= pollMs=250,
+                // đẩy muộn lượt thăm dò trạng thái ngày 1. Chính kiểu dịch nhịp
+                // này đã làm hỏng hai bản sửa ngày 0 trước đây (xem chú thích ở
+                // quickBudget). Lợi bằng 0 thì không có lý do nhận rủi ro.
+                if (realBudget > 50 && !dungMocNgay0) {
+                    auto [payload, finalPlan] = bot.planDay(*state, realBudget, &mocNgay);
                     // CHỐT CHẶN THỨ HAI: kiểm lại đồng hồ NGAY TRƯỚC KHI GỬI.
                     // Nộp muộn còn TỆ HƠN không nộp: bản nộp trượt sang cửa sổ
                     // ngày kế tiếp sẽ bị kiểm với vị trí xe của ngày mới rồi bị
@@ -766,7 +1550,21 @@ int runLive(Config config, Logger& logger) {
                         return std::make_tuple(p.valid ? 1 : 0, p.plannedNewMatchBrands,
                                                p.plannedDailyBrands, p.plannedPieces);
                     };
-                    if (quickOk && rank(finalPlan) < rank(quickPlan)) {
+                    // Chặn CẢ HAI: bản tệ hơn, VÀ bản y hệt bản đã nộp.
+                    //
+                    // Bug thật, thua m-4064 (2026-08-24): 5/10 ngày bản cải thiện
+                    // trùng TỪNG BYTE với bản nhanh mà vẫn được gửi. Gửi lại một
+                    // bản không đổi gì thì tiêu chí #1/#2/#3 y nguyên, chỉ có tiêu
+                    // chí #4 (tổng thời gian phản hồi, tính theo bản nộp CUỐI mỗi
+                    // ngày) là xấu đi: `response_ms` ngày đó nhảy từ ~0,4s lên
+                    // ~12,5s. Trận đó hoà tuyệt đối cả loại lẫn phần, thua đúng
+                    // 4590ms — mà bỏ 5 bản trùng kia tiết kiệm 62549ms.
+                    //
+                    // Bằng chứng tiêu chí #4 có thật: 4/4 trận trong toàn bộ log
+                    // hoà cả loại lẫn phần đều do bên có `response_ms_total` thấp
+                    // hơn thắng (m-2035, m-2171, m-3393, m-4064).
+                    const bool trungBanCu = payload.dump() == quickPayload.dump();
+                    if (quickOk && (rank(finalPlan) < rank(quickPlan) || trungBanCu)) {
                         logger.log(
                             "skip_worse_improved",
                             json::Value(json::Object{
@@ -774,12 +1572,92 @@ int runLive(Config config, Logger& logger) {
                                 {"final_pieces", json::Value(finalPlan.plannedPieces)},
                                 {"quick_daily_brands", json::Value(quickPlan.plannedDailyBrands)},
                                 {"final_daily_brands", json::Value(finalPlan.plannedDailyBrands)},
-                                {"note", json::Value("ban cai thien TE HON, giu ban nop som")}}));
+                                {"note", json::Value(trungBanCu
+                                                         ? "ban cai thien TRUNG HET voi ban nhanh"
+                                                         : "ban cai thien TE HON, giu ban nop som")}}));
                         submitted[state->day] = true;
                         bot.commitDay(plan);
                         setNextDayStart();
                         if (state->day >= lastDay) break;
                         continue;
+                    }
+                    // ---- CHỐT CHẶN CUỐI: KIỂM LẠI NGAY TRƯỚC KHI GỬI ----
+                    //
+                    // BUG THẬT, mất 52 điểm tiêu chí #2 và ~120 phần (m-3643,
+                    // 2026-08-20): bản cải thiện của ngày 3 có 5/7 xe tuần tra
+                    // CẠN XĂNG giữa đường (ngày 9: 3/7), server loại cả bản với
+                    // E_NO_FUEL. Bản nhanh 200ms trên bản đồ đó lại rỗng, nên
+                    // ngày coi như mất. Cùng cơ chế đã làm mất 6 ngày ở m-3640,
+                    // chỉ khác lý do bị loại (nộp muộn thay vì hết xăng).
+                    //
+                    // GỐC RỄ CHƯA TÌM RA. Đã loại trừ: validator nới tay ở giao
+                    // 0 bước (mô phỏng lại từng dòng: 0 lần cho nạp), warm start
+                    // (dựng lại hai bản nộp ngoại tuyến: 20/20 ngày hợp lệ),
+                    // `encodeDayActions` (nó ước lượng xăng THẤP nên chỉ dè dặt
+                    // hơn), đường thoát sớm bỏ qua kiểm (không có), loại xe bị
+                    // lệch (server báo nhất quán cả 10 ngày).
+                    //
+                    // Nên chặn ở CỬA CUỐI thay vì chờ tìm ra gốc: thứ gì không
+                    // vừa được kiểm thì không được gửi. Chốt này không phụ thuộc
+                    // vào việc hiểu đúng nguyên nhân, và nó bắt luôn mọi nguyên
+                    // nhân tương lai.
+                    //
+                    // Sửa TỪNG XE, không bỏ cả bản: `validatePlan` xét các agent
+                    // độc lập nhau, nên xe nào hỏng thì thay bằng tuyến của BẢN
+                    // NHANH (đã được server nhận nên chắc chắn hợp lệ), giữ
+                    // nguyên các xe còn tốt.
+                    // KIỂM `payload`, KHÔNG kiểm `finalPlan.actions`.
+                    //
+                    // Bản đầu của chốt chặn này kiểm `finalPlan.actions` bằng
+                    // `validatePlan` — và nó ĐÃ BỎ LỌT bug thật hai lần (m-3643,
+                    // m-3674): báo hợp lệ, rồi máy chủ loại với E_NO_FUEL ở đúng
+                    // bước mà mô phỏng lại gói tin đã gửi cũng cạn xăng. Lý do:
+                    // hai bên kiểm HAI VẬT KHÁC NHAU — `plan.actions` là dãy ô
+                    // đích nội bộ, còn máy chủ đọc `payload` là dãy hướng đã qua
+                    // `encodeDayActions` (tự chèn nước đi) và `encodeAgentPlan`
+                    // (tự đệm Wait). Chỗ lệch nằm đâu đó giữa hai vật đó và tôi
+                    // chưa dò ra; nên thôi dò, và kiểm luôn vật cuối cùng.
+                    {
+                        const int stepsToday = bot.setup.daySteps[state->day];
+                        std::vector<int> xeHong;
+                        std::string lyDo;
+                        if (!hexwire::validateEncodedPlan(bot.mirror.grid, state->agents, payload,
+                                                          stepsToday, bot.mirror.fuelCapacity,
+                                                          &xeHong, &lyDo)) {
+                            auto vaLai = finalPlan.actions;
+                            int soXeThay = 0;
+                            for (int ai : xeHong) {
+                                if (ai < 0 || static_cast<size_t>(ai) >= vaLai.size()) continue;
+                                vaLai[ai] = static_cast<size_t>(ai) < quickPlan.actions.size()
+                                                ? quickPlan.actions[ai]
+                                                : std::vector<hexsim::Action>{};
+                                ++soXeThay;
+                            }
+                            auto vaPayload = hexwire::encodeDayActions(
+                                bot.mirror.grid, state->agents, vaLai, stepsToday);
+                            bool sachSau = false;
+                            if (vaPayload)
+                                sachSau = hexwire::validateEncodedPlan(
+                                    bot.mirror.grid, state->agents, *vaPayload, stepsToday,
+                                    bot.mirror.fuelCapacity);
+                            logger.log("va_ban_cai_thien",
+                                       json::Value(json::Object{
+                                           {"ly_do", json::Value(lyDo)},
+                                           {"so_xe_thay", json::Value(soXeThay)},
+                                           {"sach_sau_khi_va", json::Value(sachSau)}}));
+                            if (sachSau) {
+                                payload = *vaPayload;
+                                finalPlan.actions = std::move(vaLai);
+                            } else {
+                                // Vá xong vẫn hỏng: đừng mạo hiểm, giữ nguyên
+                                // bản nhanh đã nằm ở server.
+                                submitted[state->day] = true;
+                                bot.commitDay(plan);
+                                setNextDayStart();
+                                if (state->day >= lastDay) break;
+                                continue;
+                            }
+                        }
                     }
                     plan = finalPlan;
                     bool ok = submitOnce(payload);
@@ -903,6 +1781,7 @@ int main(int argc, char** argv) {
         else if (args[i] == "--refuel-count") config.refuelCount = std::stoi(next());
         else if (args[i] == "--poll-ms") config.pollMs = std::max(200, std::stoi(next()));
         else if (args[i] == "--log") config.logFile = next();
+        else if (args[i] == "--transport") config.transport = next();
         else if (args[i].rfind("--", 0) == 0) {
             std::cerr << "Tuy chon la: " << args[i] << "\n";
             return 1;
@@ -921,10 +1800,20 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (config.logFile.empty()) {
-        Config withLog = config;
-        withLog.logFile = "logs/match-" + config.matchId + ".jsonl";
-        logger.open(withLog.logFile);
-        return runLive(std::move(withLog), logger);
+        config.logFile = "logs/match-" + config.matchId + ".jsonl";
+        logger.open(config.logFile);
+    }
+    // Ưu tiên WebSocket. ĐƯỜNG LUI CHỈ CÓ TRƯỚC KHI VÀO TRẬN — xem chú thích đầu
+    // `runLiveWs` để biết vì sao lui giữa trận đắt hơn là dừng.
+    if (config.transport != "http") {
+        bool daVaoTran = false;
+        int rc = runLiveWs(config, logger, &daVaoTran);
+        // Chơi trọn -> xong. Đã đánh thật rồi mới hỏng -> dừng tại đây, KHÔNG
+        // tiếp quản bằng HTTP. Chỉ khi chưa đánh ngày nào mới chạy lại từ đầu.
+        if (rc == 0 || daVaoTran) return rc;
+        logger.log("ws_lui_ve_http",
+                   json::Value(json::Object{
+                       {"note", json::Value("chua vao tran -> chay lai tu dau bang HTTP")}}));
     }
     return runLive(std::move(config), logger);
 }

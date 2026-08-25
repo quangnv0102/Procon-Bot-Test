@@ -198,6 +198,155 @@ inline std::optional<std::vector<int>> encodeAgentPlan(
     return out;
 }
 
+// ---- KIỂM ĐÚNG THỨ SẮP GỬI, Ở ĐÚNG DẠNG SẮP GỬI ----
+//
+// VÌ SAO CẦN, dù `validatePlan` đã có: hai hàm đó kiểm HAI VẬT KHÁC NHAU.
+// `validatePlan` xét `plan.actions` (dãy ô ĐÍCH nội bộ); máy chủ xét `payload`
+// (dãy HƯỚNG 0-5 và số bước đợi âm). Giữa chúng có `encodeDayActions` — nhận
+// `actions` theo GIÁ TRỊ, tự chèn thêm một nước "bước khỏi ô đường", rồi
+// `encodeAgentPlan` tự đệm Wait cho tròn ngày.
+//
+// BUG THẬT, hai lần, chưa tìm ra gốc (m-3643 ngày 3 và 9, m-3674 ngày 3):
+// `validatePlan` chạy ngay trước khi gửi báo HỢP LỆ, nhưng mô phỏng lại đúng
+// gói tin đã gửi thì cạn xăng giữa đường, và máy chủ loại với E_NO_FUEL ở
+// ĐÚNG bước đó (m-3674: xe 6, bước 49, còn 0 cần 2). Đã loại trừ: xăng đầu
+// ngày lệch, trạng thái đường (không đổi chi phí xăng), nước đi chèn thêm
+// (hỏng ở lệnh 26/34 chứ không phải lệnh cuối), nạp khống (0 lần).
+//
+// Nên thay vì tiếp tục dò chỗ lệch, kiểm luôn VẬT CUỐI CÙNG. Hàm này không
+// phụ thuộc vào việc hiểu đúng nguyên nhân, và nó khép mọi khoảng trống giữa
+// `plan.actions` và `payload` — kể cả khoảng trống chưa ai biết.
+//
+// Mô phỏng đúng thứ tự luật (thể lệ mục 5-6): kề ô, không vào ao, ĐỦ XĂNG
+// LÚC RA LỆNH, tổng bước tròn ngày; nạp đầy khi cùng ô với xe tiếp liệu.
+// Trả về false nếu có xe hỏng, và ghi chỉ số các xe đó vào `xeHong`.
+inline bool validateEncodedPlan(const hexpath::Grid& grid,
+                                const std::vector<AgentState>& agents,
+                                const json::Value& payload, int stepsToday, int fuelCapacity,
+                                std::vector<int>* xeHong = nullptr,
+                                std::string* reason = nullptr) {
+    if (!payload.isArray() || payload.size() != agents.size()) {
+        if (reason) *reason = "payload khong khop so agent";
+        return false;
+    }
+    struct Khoang { int cell; int tu; int den; };
+
+    // Dựng khoảng thời gian-vị trí của một agent từ dãy hướng đã mã hoá.
+    // Trả nullopt nếu chính dãy đó đã không hợp lệ (hướng lạ, ô không kề/ao).
+    auto duongDi = [&](size_t ai, std::vector<Khoang>* ra, int* tongBuoc) -> bool {
+        int cell = agents[ai].pos;
+        int t = 0;
+        const json::Value& p = payload[ai];
+        if (!p.isArray()) return false;
+        for (size_t k = 0; k < p.size(); ++k) {
+            long long x = p[k].asInt(0);
+            if (x < 0) {  // đợi
+                if (ra) ra->push_back({cell, t, t + static_cast<int>(-x)});
+                t += static_cast<int>(-x);
+                continue;
+            }
+            auto next = applyDirection(cell, static_cast<int>(x), grid.width, grid.height);
+            if (!next) return false;  // hướng ra ngoài lưới
+            hexpath::MoveCost mc = hexpath::moveCostOf(grid.cells[cell]);
+            if (!mc.passable || !hexpath::moveCostOf(grid.cells[*next]).passable) return false;
+            if (ra) ra->push_back({cell, t, t + mc.steps});
+            t += mc.steps;
+            cell = *next;
+        }
+        if (ra) ra->push_back({cell, t, stepsToday});
+        if (tongBuoc) *tongBuoc = t;
+        return true;
+    };
+
+    std::vector<Khoang> khoangNap;
+    bool coXeTiepLieu = false;
+    for (size_t ai = 0; ai < agents.size(); ++ai) {
+        if (agents[ai].kind != 1) continue;
+        coXeTiepLieu = true;
+        if (!duongDi(ai, &khoangNap, nullptr)) {
+            if (xeHong) xeHong->push_back(static_cast<int>(ai));
+            if (reason) *reason = "lo trinh xe tiep lieu khong hop le";
+        }
+    }
+    auto duocNap = [&](int c, int a, int b) {
+        if (!coXeTiepLieu) return false;
+        for (const auto& k : khoangNap)
+            if (k.cell == c && k.tu <= b && a < k.den) return true;
+        return false;
+    };
+
+    bool ok = true;
+    for (size_t ai = 0; ai < agents.size(); ++ai) {
+        const bool patrol = agents[ai].kind == 0;
+        int cell = agents[ai].pos;
+        int fuel = agents[ai].fuel;
+        int t = 0;
+        auto hong = [&](const std::string& why) {
+            ok = false;
+            if (xeHong) xeHong->push_back(static_cast<int>(ai));
+            if (reason && reason->empty())
+                *reason = "xe " + std::to_string(ai) + " (buoc " + std::to_string(t) + "): " + why;
+        };
+        const json::Value& p = payload[ai];
+        if (!p.isArray()) { hong("khong phai mang"); continue; }
+        bool loi = false;
+        for (size_t k = 0; k < p.size() && !loi; ++k) {
+            long long x = p[k].asInt(0);
+            if (x < 0) {
+                t += static_cast<int>(-x);
+                if (patrol && duocNap(cell, t + static_cast<int>(x), t)) fuel = fuelCapacity;
+                continue;
+            }
+            if (x > 5) { hong("huong khong hop le"); loi = true; break; }
+            auto next = applyDirection(cell, static_cast<int>(x), grid.width, grid.height);
+            if (!next) { hong("o dich ngoai luoi"); loi = true; break; }
+            hexpath::MoveCost mc = hexpath::moveCostOf(grid.cells[cell]);
+            if (!mc.passable) { hong("di tu o ao"); loi = true; break; }
+            if (!hexpath::moveCostOf(grid.cells[*next]).passable) { hong("di vao o ao"); loi = true; break; }
+            if (patrol) {
+                if (duocNap(cell, t, t)) fuel = fuelCapacity;
+                if (fuel < mc.fuel) {
+                    hong("khong du nhien lieu (con " + std::to_string(fuel) + ", can " +
+                         std::to_string(mc.fuel) + ")");
+                    loi = true;
+                    break;
+                }
+                fuel -= mc.fuel;
+                // ĐÃ BỎ (2026-08-26): cấp xăng GIỮA LÚC ĐANG RỜI ô, tức
+                //     if (mc.steps >= 2 && duocNap(cell, t, t + mc.steps - 1))
+                //
+                // Nó coi xe tuần tra đang trên đường rời ô c là vẫn "ở" c suốt
+                // thời gian di chuyển, nên nếu xe tiếp liệu TỚI c giữa chừng thì
+                // vẫn tính là gặp nhau. Máy chủ KHÔNG tính vậy.
+                //
+                // Bug thật, m-4182 ngày 9 (dựng lại bằng tools/fuel_trace.exe):
+                //   xe 2 rời ô 595 ở bước 21 (nước đi 2 bước, tới nơi ở bước 23)
+                //   xe tiếp liệu TỚI ô 595 ở bước 22
+                //   -> validator cấp đầy bình 200; máy chủ không cấp gì
+                //   -> ta tưởng xe còn 143 xăng ở bước 114, máy chủ báo
+                //      E_NO_FUEL (xe 2, bước 114): còn 0, cần 1  <- khớp từng số
+                //      với truy vết độc lập viết lại theo thể lệ.
+                //
+                // Thể lệ mục 53 đòi "ở CÙNG Ô với xe tuần tra trong MỘT HOẶC
+                // NHIỀU BƯỚC". Xe đang giữa nước đi thì không thoả nghĩa đó.
+                //
+                // Chiều sai nguy hiểm là ĐÁNH GIÁ THỪA xăng: nó khiến ta nộp một
+                // bản mà máy chủ loại, và theo thể lệ thì cả đội đứng yên nguyên
+                // ngày. Đánh giá thiếu thì chỉ dè dặt hơn một chút.
+            }
+            if (t + mc.steps > stepsToday) { hong("khong du buoc de hoan thanh"); loi = true; break; }
+            t += mc.steps;
+            cell = *next;
+            if (patrol && duocNap(cell, t, t)) fuel = fuelCapacity;
+        }
+        if (loi) continue;
+        // Thể lệ đòi kế hoạch phủ ĐÚNG số bước của ngày.
+        if (t != stepsToday)
+            hong("tong buoc " + std::to_string(t) + " != " + std::to_string(stepsToday));
+    }
+    return ok;
+}
+
 // Kế hoạch "an toàn tuyệt đối": mọi agent đứng yên tròn ngày.
 inline json::Value allWaitPlan(size_t agentCount, int stepsToday) {
     json::Array arr;

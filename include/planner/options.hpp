@@ -64,6 +64,32 @@ struct PlannerOptions {
     // (tranh chấp CPU khác nhau) từng cho ra hai kết luận trái ngược nhau về
     // cùng một nhóm bản đồ, cả hai đều sai.
     int lnsBeamTimeShare = 50;
+
+    // Mốc chia ngân sách một ngày (phần trăm của timeBudgetMs):
+    //   [0, passTimeShare)            = các lượt pass (beam)
+    //   [passTimeShare, repairTimeShare) = vá phủ loại + tái tổ hợp B&B
+    //   [repairTimeShare, lnsEndShare)   = LNS
+    //   [lnsEndShare, 100]               = dàn quân + vét cuối ngày
+    // LNS chỉ ăn phần THỪA của hai pha đầu, nên khi pha đầu chạy hết hạn (bản đồ
+    // khó) LNS gần như không chạy được vòng nào. Ba số này để đo lại tỉ lệ đó.
+    //
+    // 30/50 (khong phai 55/85): do tren 78 ban do THAT, 1 seed, cung binary.
+    //   ngan sach 400ms: +35,4 phan/tran (se=10,3, t=3,44), loai TRUNG TINH
+    //                    (+0,40, t=0,29) -> khong danh doi tieu chi #1/#2.
+    //   ngan sach 4300ms: +0,46 phan (t=0,34), loai -0,01 -> KHONG hoi quy o
+    //                     cau hinh that.
+    // Ly do: hai pha dau khong dung het khoang cua no, no chi CHAN LNS. Cat bot
+    // chi co tac dung tren ban do KHO (noi pha dau chay den han); ban do de xong
+    // som nen khong doi gi. Da thu cat sau hon (25/45, 20/40, 15/30): lai bao
+    // hoa tu ~25/45 nhung phuong sai tang (se 9,4 -> 13,5) nen khong lay.
+    // lnsEndShare GIU 88: phan sau moc do la buoc "vet cuoi ngay" (2e), da do
+    // duoc la ban sua THANG; 40/60/92 nhinh hon o mot phep do nhung lan vao dung
+    // cho do nen bo.
+
+
+    int passTimeShare = 30;
+    int repairTimeShare = 50;
+    int lnsEndShare = 88;
 };
 
 // Tự suy beamWidth/pathBranch/poolCap/ruinMax/assignBudgetMs từ QUY MÔ THẬT

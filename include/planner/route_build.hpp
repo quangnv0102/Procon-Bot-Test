@@ -252,6 +252,23 @@ inline RouteResult rolloutNode(const BeamContext& ctx, const std::vector<int>& l
             if (ledger[s] <= 0) continue;
             int brand = ctx.match.destinations[s].franchiseId;
             if (onlyNewBrand && (ctx.todayBrands.count(brand) || node.routeBrands.count(brand))) continue;
+            // KIỂM MỐC DỪNG THEO TỪNG QUÁN, không chỉ ở đầu lượt gọi.
+            //
+            // Vòng này chạy tới 128 quán, và lượt `routes()` ĐẦU TIÊN cho mỗi
+            // cặp (mask, đích) mới phải dựng cả một bảng Dijkstra đa nhãn — đắt
+            // hơn nhiều so với 2,7 µs của một truy vấn đã có bảng. Kiểm một lần
+            // ở đầu `stepToNext` rồi chạy trọn vòng có thể vượt hạn rất xa.
+            //
+            // Đo thật (m-3678, ngân sách bản nhanh 200ms + lưới an toàn 50ms):
+            // lập kế hoạch mất 359ms và 298ms ở hai ngày, tức vượt ~130ms. Trước
+            // đây lưới an toàn chỉ có 5ms nên mức vượt chìm trong nhiễu; khi nới
+            // lên 50ms thì nó lộ ra và ăn vào đúng khoảng lề mỏng nhất của ngày
+            // 1 giây.
+            //
+            // Đây là CÙNG bài học đã ghi ở beamSearchPatrol bên dưới ("kiểm
+            // deadline theo TỪNG NODE, không chỉ đầu mỗi tầng"), chỉ là chưa
+            // được áp cho vòng này.
+            if (std::chrono::steady_clock::now() >= ctx.deadline) break;
 
             // GIỮ options.front() (phương án ít bước nhất). Đã THỬ VÀ BÁC BỎ
             // (BTC, 2026-07-28) giả thuyết "chọn front() là sai vì nó tốn xăng
@@ -461,8 +478,16 @@ inline BeamNode replayPrefix(const BeamContext& ctx, const hexsim::AgentState& a
         hexpath::MoveCost mc = hexpath::moveCostOf(ctx.match.grid.cells[node.cell]);
         if (hubFromAt(node.cell) <= node.t) node.fuel = ctx.match.fuelCapacity;
         node.fuel -= mc.fuel;
-        if (mc.steps >= 2 && hubFromAt(node.cell) <= node.t + mc.steps - 1)
-            node.fuel = ctx.match.fuelCapacity;
+        // ĐÃ BỎ (2026-08-26): nạp xăng GIỮA LÚC ĐANG RỜI ô, tức
+        //     if (mc.steps >= 2 && hubFromAt(node.cell) <= node.t + mc.steps - 1)
+        //
+        // Thể lệ mục 53 đòi "ở CÙNG Ô trong MỘT HOẶC NHIỀU BƯỚC"; xe đang giữa
+        // một nước đi thì không thoả. Bằng chứng đầy đủ (m-4182 ngày 9, xe 2,
+        // bước 114) ghi ở hexwire::validateEncodedPlan.
+        //
+        // PHẢI bỏ ở ĐÂY nữa, không chỉ ở validator: nếu bộ dựng lộ trình vẫn tin
+        // luật cũ thì nó sinh ra tuyến mà chính validator của ta loại — bản cải
+        // thiện bị vứt và ta rơi về bản nhanh, tệ hơn cả trước khi sửa.
         node.t += mc.steps;
         node.cell = target;
         if (hubFromAt(node.cell) <= node.t) node.fuel = ctx.match.fuelCapacity;

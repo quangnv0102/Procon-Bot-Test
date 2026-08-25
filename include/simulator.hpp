@@ -208,10 +208,25 @@ struct Match {
                 }
             }
 
-            // Pha 3: xe tiếp liệu cùng ô với xe tuần tra >=1 bước -> nạp đầy (mục 6).
+            // Pha 3: xe tiếp liệu cùng ô với xe tuần tra >=1 bước -> nạp đầy
+            // (thể lệ mục 53: "ở cùng ô với một xe tuần tra trong một hoặc
+            // nhiều bước, nhiên liệu của xe tuần tra sẽ tự động được nạp đầy").
+            //
+            // XE ĐANG GIỮA MỘT NƯỚC ĐI THÌ KHÔNG TÍNH. Trong lúc di chuyển,
+            // `agent.pos` vẫn là ô NGUỒN cho tới khi nước đi xong, nên nếu không
+            // loại trừ thì một xe đang rời ô c vẫn được coi là "ở" c và được nạp
+            // bởi xe tiếp liệu vừa tới c — máy chủ KHÔNG tính vậy.
+            //
+            // Bằng chứng: m-4182 ngày 9, xe 2 rời ô 595 ở bước 21 (nước đi 2
+            // bước), xe tiếp liệu tới 595 ở bước 22. Mô hình cũ cấp đầy bình;
+            // máy chủ loại cả bản với E_NO_FUEL ở bước 114. Xem chú thích đầy đủ
+            // ở hexwire::validateEncodedPlan.
             for (auto& team : teams) {
-                for (auto& agent : team.agents) {
+                for (size_t ai = 0; ai < team.agents.size(); ++ai) {
+                    auto& agent = team.agents[ai];
                     if (agent.type != VehicleType::Patrol) continue;
+                    const auto& act = team.active[ai];
+                    if (act.busy && act.type == ActionType::Move) continue;  // đang giữa nước đi
                     bool refuelPresent = std::any_of(
                         team.agents.begin(), team.agents.end(), [&](const AgentState& other) {
                             return other.type == VehicleType::Refuel && other.pos == agent.pos;

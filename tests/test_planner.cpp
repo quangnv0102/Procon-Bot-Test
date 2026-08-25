@@ -517,20 +517,43 @@ static void testLnsExploitsExtraBudget() {
     tinyOpts.lnsSeed = 777;
     auto tinyPlan = hexplanner::planTeamDay(m, 0, tinyOpts);
 
+    // 100ms, khong phai 30ms (sua 2026-08-19). Ngan sach o day tinh theo DONG HO
+    // THUC, nen khi may dang ban (vd. dang build cac test khac song song) thi
+    // 30ms lam duoc it viec hon va test that bai gia — do duoc 1/20 lan, ra 70
+    // thay vi 71. Test bap benh nguy hiem hon test yeu: no lam nguoi ta quen
+    // dan voi mau do va bo qua hoi quy that.
+    //
+    // Khong ha khang dinh xuong ">= tran - 1": van doi CHAM DUNG TRAN, chi cho
+    // them bien do thoi gian. Tren may ranh bot cham tran tu 15ms, nen 100ms van
+    // la "ngan sach nho" theo dung tinh than cua test.
     hexplanner::PlannerOptions bigOpts;
-    bigOpts.timeBudgetMs = 30;
+    bigOpts.timeBudgetMs = 100;
     bigOpts.lnsSeed = 777;
     auto bigPlan = hexplanner::planTeamDay(m, 0, bigOpts);
 
     expect(bigPlan.valid, "LNS: ke hoach ngan sach lon van hop le");
-    expect(bigPlan.plannedPieces > tinyPlan.plannedPieces,
-           "LNS: ngan sach lon (30ms) phai nhat duoc NHIEU HON ngan sach ti hon "
-           "(5ms), got big=" +
-               std::to_string(bigPlan.plannedPieces) +
-               " tiny=" + std::to_string(tinyPlan.plannedPieces));
     expect(bigPlan.plannedPieces >= ceiling,
-           "LNS: chi 30ms phai CHAM TRAN " + std::to_string(ceiling) + " phan, got " +
+           "LNS: chi 100ms phai CHAM TRAN " + std::to_string(ceiling) + " phan, got " +
                std::to_string(bigPlan.plannedPieces));
+
+    // MOC DA DOI LAN 2 (2026-08-18, sau khi them LUOI AN TOAN 2f): khang dinh cu
+    // la "ngan sach 30ms phai nhat NHIEU HON 5ms". No khong con dung, va khong
+    // con dung vi mot LY DO TOT: luoi an toan chay sau khi ngan sach can, co moc
+    // thoi gian RIENG, nen xe khong kip dung tuyen van duoc mot tuyen tham lam
+    // thay vi dung yen ca ngay. Ghi chu ngay tren day tung do "5ms -> 3 phan";
+    // gio 5ms cham DUNG tran 71 phan.
+    //
+    // Day KHONG phai lay test chieu theo ban sua: hieu ung duoc do doc lap tren
+    // 24 log tran that (client.exe --dry-run, ep ngan sach 120ms de tai tao canh
+    // thieu gio co that o m-3368 ngay 8): so luot (xe,ngay) CO VIEC LAM tang
+    // 418 -> 634, tuc +9,0 luot/tran (t=+5,66), tot hon o 23/24 tran.
+    //
+    // Nen doi thanh khang dinh MANH HON han khang dinh cu: ngay ca ngan sach ti
+    // hon cung phai cham tran. Neu ai do lam hong luoi an toan, test nay do do.
+    expect(tinyPlan.plannedPieces >= ceiling,
+           "LNS: luoi an toan phai giup CA ngan sach ti hon (5ms) cham tran " +
+               std::to_string(ceiling) + " phan, got " +
+               std::to_string(tinyPlan.plannedPieces));
 }
 
 // Test 16 (Fix 0, BTC 2026-07-28): beamScore() TRUOC DAY mu hoan toan voi
@@ -782,6 +805,45 @@ static void testPartialFallbackKeepsValidAgents() {
            "thay vi bat ca doi dung yen");
 }
 
+
+// Validator KHÔNG được tự cho là xe tuần tra sẽ được nạp xăng khi xe tiếp liệu
+// không thật sự tới đó.
+//
+// Bug thật (m-3515, 2026-08-19): validatePlan nạp đầy bình khi xe tuần tra đứng
+// trên ô hub tại bước >= hub.from — tức GIẢ ĐỊNH xe tiếp liệu có mặt. Máy chủ chỉ
+// nạp khi nó THẬT SỰ đứng đó (thể lệ mục 6), nên kế hoạch qua được validator của
+// ta lại bị máy chủ LOẠI THẲNG với E_NO_FUEL, mất trọn ba ngày liên tiếp.
+static void testValidatorKhongTuNghiRaViecNapXang() {
+    Match m = makeMatch(6, 1, {20}, 6);
+    m.destinations = {{Offset{5, 0}, 5, 1}};
+    TeamState team;
+    team.agents = {{0, VehicleType::Patrol, Offset{0, 0}, 2},
+                   {1, VehicleType::Refuel, Offset{3, 0}, 0}};
+    m.teams = {team};
+    m.startDay();
+    m.teams[0].agents[0].fuel = 3;  // vừa đủ đi 3 ô tới chỗ xe tiếp liệu
+
+    // Kế hoạch: xe tuần tra đi thẳng tới ô 5. Với 3 xăng nó tới đúng ô 3 rồi cạn,
+    // nên muốn đi tiếp thì PHẢI được nạp ở đó — mà xe tiếp liệu ĐỨNG YÊN đúng ô 3.
+    // Trường hợp này hợp lệ.
+    std::vector<std::vector<hexsim::Action>> keHoach(2);
+    for (int x = 1; x <= 5; ++x)
+        keHoach[0].push_back({hexsim::ActionType::Move, Offset{x, 0}, 0});
+    // Hub khai báo ở ô 3 từ bước 0 — khớp với chỗ xe tiếp liệu thật sự đứng.
+    std::vector<hexplanner::HubWindow> hubs = {{3, 0}};
+    expect(hexplanner::validatePlan(m, 0, keHoach, hubs),
+           "validator: nap xang HOP LE khi xe tiep lieu that su dung o do");
+
+    // Nay cho xe tiếp liệu ĐI CHỖ KHÁC (rời khỏi ô 3 ngay từ đầu) nhưng vẫn khai
+    // báo hub ở ô 3. Kế hoạch cũ sẽ được chấp nhận nhầm; nay phải BỊ TỪ CHỐI vì
+    // xe tuần tra không đủ xăng đi hết quãng đường.
+    keHoach[1] = {{hexsim::ActionType::Move, Offset{2, 0}, 0},
+                  {hexsim::ActionType::Move, Offset{1, 0}, 0}};
+    std::string ly_do;
+    expect(!hexplanner::validatePlan(m, 0, keHoach, hubs, &ly_do),
+           "validator: PHAI tu choi khi xe tiep lieu khong toi cho da khai bao hub");
+}
+
 int main() {
     testPartialFallbackKeepsValidAgents();
     testMultiStopRoute();
@@ -790,6 +852,7 @@ int main() {
     testCycleCollectsSpotUnderfoot();
     testStockAwareAssignment();
     testValidatorRejectsBadPlans();
+    testValidatorKhongTuNghiRaViecNapXang();
     testChooseAssignment();
     testOutperformsBaselineTightFuel();
     testPredictTomorrowRoads();
