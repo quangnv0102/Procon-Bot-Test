@@ -128,6 +128,21 @@ struct BeamNode {
     // fuel>=0 luôn đúng cho mọi node -> không đổi thứ tự so sánh, hành vi CŨ
     // giữ nguyên y hệt.
     Score beamScore(int fuelFloor) const {
+        // ĐÃ THỬ VÀ BÁC BỎ (2026-08-27): đưa `pieces` LÊN TRƯỚC cờ giữ-xăng.
+        //
+        // Lý lẽ nghe rất vững: 8/10 trận thua với đối thủ thật là HOÀ KỊCH TRẦN
+        // tiêu chí loại rồi thua ở số phần (m-4062 −48, m-4182 −51, m-4185 −42).
+        // Khi loại đã phủ đủ, hai thành phần đầu bằng nhau, nên thứ tự hiện tại
+        // xếp "giữ xăng" TRÊN "thu thêm phần" — nghe như phanh đúng lúc cần tăng
+        // tốc. Sàn xăng lại rất cao: graduatedFuelFloor đòi giữ ~83% lượng xăng
+        // HIỆN CÓ, tức mỗi lộ trình chỉ được tiêu ~17%.
+        //
+        // ĐO GHÉP CẶP (cùng binary, bật/tắt bằng biến môi trường, 2 bản đồ thua
+        // ở số phần x 3 hạt giống): TỔNG −47 phần.
+        //   m-4062: +10, −11, +12  -> +11 (nhiễu)
+        //   m-4185: −37, −13, −8   -> −58 (nhất quán xấu)
+        // Nên cái phanh này KHÔNG phải chỗ nghẽn — nó đang có ích thật. Khoảng
+        // cách 3-7% ở số phần nằm ở chỗ khác, đừng thử lại hướng này.
         return {newMatch, newDaily, fuel >= fuelFloor ? 1 : 0, pieces, fuel, -t};
     }
 };
