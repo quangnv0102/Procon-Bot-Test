@@ -773,6 +773,36 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                         RouteResult cand =
                             buildRouteFromSpotOrder(ctx, team.agents[pi], order, ledger);
                         if (!routeValidForAgent(pi, cand.actions)) continue;
+                        // ---- GỐC RỄ CỦA VIỆC KHÔNG PHỦ ĐỦ 32 LOẠI ----
+                        //
+                        // Đo 2026-08-28 (HEX_DBG_VA2, fixture m-4183): khâu vá
+                        // này thử 5-16 loại mỗi ngày mà chỉ chèn được 0-5, và
+                        //   tuChoi_khongHopLe = 0 ở MỌI NGÀY
+                        // tức KHÔNG hề bị xăng hay bước chặn. Nó bị chặn vì:
+                        //   ngay=2 xe=3 quan=3 | loaiNgay 31 -> 29 | tuyen 7 -> 5 quan
+                        //   ngay=2 xe=5 quan=0 | loaiNgay 26 -> 23 | tuyen 5 -> 3 quan
+                        // Chèn thêm 1 quán làm xe ĐÁNH RƠI 2 quán khác, nên tổng
+                        // loại toàn đội GIẢM và phép chèn bị từ chối đúng.
+                        //
+                        // Lý do: `buildRouteFromSpotOrder` đi ĐÚNG thứ tự đưa
+                        // vào, quán nào không tới nổi trong ngân sách thì bỏ qua.
+                        // Chèn vào giữa làm cả đuôi tuyến lệch pha và rụng.
+                        //
+                        // ĐÃ THỬ VÀ BÁC BỎ (2026-08-28): gọi `localSearchSpotOrder`
+                        // (2-opt + Or-opt, vốn chỉ dùng ở khâu LNS) ngay sau khi
+                        // chèn, để quán mới được hấp thụ vào tuyến thay vì đẩy
+                        // đuôi ra ngoài. Đo trên bàn đo chuẩn:
+                        //   nhóm bệnh   LOAI 1576 -> 1560, phần 1975 -> 1894,
+                        //               CHETXANG 0 -> 14
+                        //   đối chứng   phần 1916 -> 1889
+                        // Hỏng vì nó dựng lại tuyến 12 lần cho MỖI vị trí chèn
+                        // thử, ngốn hết `deadlineRepair` nên khâu vá làm được ít
+                        // việc hơn và các pha sau bị đói giờ.
+                        //
+                        // Hướng đúng nếu quay lại: giảm số lần dựng lại (chỉ tinh
+                        // chỉnh ứng viên TỐT NHẤT trong các vị trí chèn, không
+                        // tinh chỉnh từng vị trí), hoặc cấp riêng ngân sách cho
+                        // khâu vá thay vì lấy chung.
                         std::vector<RouteResult> thu = best.routes;
                         thu[pi] = cand;
                         Score sc = teamScoreOf(thu);
@@ -787,6 +817,32 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
             }
         }
     }
+
+    // ĐÃ THỬ VÀ BÁC BỎ (2026-08-28): pha sinh BỂ LỘ TRÌNH ĐA DẠNG THEO VÙNG.
+    //
+    // Nhắm vào một triệu chứng CÓ THẬT, đo được trên m-4183/m-4232: mỗi ngày bot
+    // thu ~30 phần nhưng chỉ ra ~25 loại — tức ~5 lượt ghé TRÙNG quán đã có xe
+    // khác phủ, trong khi ~7 quán KHÔNG AI TỚI. Chuyển được 5 lượt đó sang quán
+    // chưa phủ là +5 loại/ngày = +50 điểm tiêu chí #2 cả trận.
+    //
+    // Và chú thích ngay dưới (2b') tự chỉ đúng chỗ: "bottleneck nằm ở khâu SINH
+    // lộ trình... route pool sẵn có không đủ đa dạng để B&B khai thác thêm".
+    //
+    // Cách làm đã thử: với mỗi xe, ép sinh thêm 5 tuyến BẮT ĐẦU TỪ NHỮNG QUÁN
+    // KHÁC NHAU rải đều theo khoảng cách, để B&B có lựa chọn phân công lãnh thổ
+    // thật thay vì chọn giữa bảy tuyến na ná nhau.
+    //
+    // ĐO TRÊN BÀN ĐO CHUẨN:
+    //   nhóm bệnh   LOAI 1577 -> 1574,  phần 1977 -> 1982   (đứng im)
+    //   đối chứng   LOAI  840 ->  835,  phần 1923 -> 1884   (xấu đi)
+    //
+    // Vì sao hỏng: các tuyến ép-bắt-đầu-từ-một-quán được dựng tham lam nên chất
+    // lượng thua hẳn tuyến của beam, B&B gần như không dùng cái nào; đổi lại
+    // chúng ngốn `deadlineRepair` nên khâu vá phủ loại làm được ít việc hơn.
+    //
+    // Bài học: ĐA DẠNG KHÔNG ĐỦ — bể cần thêm ứng viên vừa khác nhau vừa TỐT.
+    // Muốn vậy phải cho beam chạy lại với ràng buộc vùng, không phải dựng tham
+    // lam. Đắt hơn nhiều, và chưa có bằng chứng là đáng.
 
     // ---- 2b'. Tái tổ hợp hồ lộ trình (B&B trên route pool) ----
     // Chọn lại đúng một lộ trình mỗi xe từ TẤT CẢ ứng viên các pass đã sinh,
@@ -1435,6 +1491,67 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                 if (tot.ready && tot.endFuel == fuelCap) break;
             }
             if (tot.endFuel > cur.endFuel) cur = std::move(tot);
+        }
+    }
+
+    // ---- 2e'''. DÙNG BƯỚC THỪA ĐỂ VỀ NẠP ĐẦY ----
+    //
+    // BẰNG CHỨNG (đo 2026-08-27 trên fixture m-4183 bằng HEX_DBG_LOAI):
+    // xăng đội đầu ngày quyết định số loại phủ được trong ngày, gần như tuyến tính
+    //     448/448 xăng -> 32 loại      257 -> 28      208 -> 24
+    //     308      -> 28               184 -> 21      155 -> 17
+    // Mà bot chỉ giữ được 155-308 trên 448, và chỉ nạp thành công 21 lần trên 70
+    // lượt (xe, ngày).
+    //
+    // Cùng lúc đó nó BỎ KHÔNG 34% SỐ BƯỚC (DUNGBUOC=65,7%). Tức xe thừa bước mà
+    // thiếu xăng — đúng thứ đổi được cho nhau: sau khi làm xong việc trong ngày,
+    // nếu còn bước thì đi nốt về trạm, kết thúc ngày với BÌNH ĐẦY thay vì với
+    // đúng khoản dự trữ tối thiểu.
+    //
+    // KHÁC 2e'' ở trên: 2e'' THAY THẾ lộ trình của xe không thu được gì. Bước này
+    // NỐI THÊM vào cuối lộ trình đang có, nên không mất một phần udon nào — chỉ
+    // tiêu số bước vốn đang bỏ phí. Về mặt lý thuyết nó không thể làm xấu đi:
+    // số phần hôm nay giữ nguyên, xăng ngày mai tăng.
+    if (!patrolIdx.empty() && !lastDay) {
+        for (int pi : patrolIdx) {
+            RouteResult& cur = best.routes[pi];
+            if (cur.endFuel >= fuelCap) continue;              // đã đầy
+            if (cur.usedSteps >= stepsToday) continue;         // hết bước
+            if (cur.endCell < 0) continue;
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            const int conBuoc = stepsToday - cur.usedSteps;
+            const uint32_t mask = router.activeMask(cur.usedSteps);
+            for (const auto& hub : hubs) {
+                if (hub.cell < 0 || hub.cell == cur.endCell) continue;
+                if (hub.from > stepsToday) continue;
+                bool xong = false;
+                for (const auto& opt :
+                     router.routes(cur.endCell, cur.endFuel, mask, hub.cell, conBuoc)) {
+                    if (opt.steps > conBuoc) continue;
+                    if (cur.usedSteps + opt.steps < hub.from) continue;  // tới trước khi trạm mở
+                    // KHÔNG ĐÁNH CƯỢC CẢ BÌNH VÀO CHUYẾN VỀ TRẠM.
+                    //
+                    // Bản đầu đặt thẳng `endFuel = fuelCap`, tức coi như tới nơi
+                    // là chắc chắn được nạp. Đo ra `CHETXANG` bật từ 1 lên 12:
+                    // khi vì lý do nào đó không nạp được, xe nằm chết ngay tại
+                    // ô trạm với 0 xăng — mất trắng những ngày còn lại.
+                    //
+                    // Nay đòi tới nơi vẫn còn xăng để tự đi tiếp. Chuyến nào
+                    // phải vét tới giọt cuối thì không nhận.
+                    if (opt.endFuel < 2) continue;
+                    RouteResult noiThem = cur;
+                    for (int c : opt.cells) noiThem.actions.push_back(makeMove(c, g.width));
+                    noiThem.endCell = opt.cells.empty() ? cur.endCell : opt.cells.back();
+                    noiThem.endFuel = fuelCap;  // kết thúc tại trạm -> nạp đầy
+                    noiThem.usedSteps = cur.usedSteps + opt.steps;
+                    noiThem.ready = true;
+                    if (!routeValidForAgent(pi, noiThem.actions)) continue;
+                    cur = std::move(noiThem);
+                    xong = true;
+                    break;  // router trả theo thứ tự ít bước dần
+                }
+                if (xong) break;
+            }
         }
     }
 

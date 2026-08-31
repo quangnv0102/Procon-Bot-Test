@@ -170,6 +170,19 @@ inline void collectAlongPath(const BeamContext& ctx, const std::vector<int>& led
     node.t += option.steps;
 }
 
+// ĐÃ THỬ VÀ BÁC BỎ (2026-08-28): thêm ĐIỂM VỊ TRÍ KẾT THÚC vào ô cuối thước đo
+// — hai lộ trình hoà mọi tiêu chí thì chọn cái kết thúc gần quán hơn.
+//
+// Lý lẽ: thể lệ cho kho MỌI QUÁN hồi đầy vào đầu mỗi ngày, nên chỗ xe đứng lúc
+// hết ngày quyết định năng suất hôm sau; mà bot lập kế hoạch từng ngày rời rạc,
+// vị trí kết thúc chỉ bị ràng buộc bởi dự trữ xăng chứ không hề được chấm điểm.
+// Đặt ở ô CUỐI CÙNG nên về lý thuyết không đánh đổi mất gì.
+//
+// ĐO GHÉP CẶP (cùng binary, bật/tắt bằng biến môi trường, 3 bản đồ x 3 hạt
+// giống, ngân sách 4000ms): −16 +5 −9 −30 +44 +12 −16 −30 +45
+//   TỔNG +5 trên 4950 phần = +0,1%. Bốn cặp dương, năm cặp âm.
+// Vô hiệu. Nhiễu một cặp tới ±45 nên phép đo này chỉ phân biệt được hiệu ứng
+// lớn hơn ~2%; nếu có lợi ích thì nó nhỏ hơn thế.
 inline Score routeScore(const BeamContext& ctx, int newMatch, int newDaily, int pieces, bool ready,
                         int fuel, int t) {
     if (ctx.lastDay) return {newMatch, newDaily, pieces, -t, 0, 0};
@@ -435,6 +448,32 @@ inline RouteResult localSearchSpotOrder(const BeamContext& ctx,
     RouteResult best = start;
     if (best.collected.size() < 3) return best;  // dưới 3 quán thì không có gì để sắp lại
     std::vector<int> order = best.collected;
+
+    // ĐÃ THỬ VÀ BÁC BỎ (2026-08-28): thay 12 nước bốc ngẫu nhiên dưới đây bằng
+    // HẠ DỐC THẬT — dựng ma trận chi phí quán–quán một lần mỗi ngày (|quán| lượt
+    // Dijkstra, ~3ms) rồi quét trọn lân cận (2-opt + Or-opt) bằng ma trận, chỉ
+    // dựng lại tuyến thật để kiểm ứng viên tốt nhất mỗi vòng.
+    //
+    // Lý lẽ rất vững: với tuyến 7 quán, lân cận có 63 nước, nên 12 nước ngẫu
+    // nhiên chỉ là lấy mẫu 19% một lượt — không phải tìm kiếm cục bộ. Và chú
+    // thích ngay dưới đã đo được tuyến của bot dài GẤP ~4 LẦN mức lý thuyết.
+    //
+    // ĐO TRÊN BÀN ĐO CHUẨN (nhóm bệnh 2 bản đồ x 3 hạt giống, đối chứng 4 bản đồ):
+    //   mốc               LOAI 1577  phần 1977 | đối chứng phần 1923
+    //   ma trận theo BƯỚC LOAI 1494  phần 1825 | đối chứng phần 1935  CHETXANG 0->12
+    //   ma trận theo XĂNG LOAI 1580  phần 1978 | đối chứng phần 1904
+    // Không phương án nào lãi.
+    //
+    // LÝ DO GỐC, đáng nhớ hơn cả kết quả: TRONG GAME NÀY BƯỚC VÀ XĂNG ĐỐI NGHỊCH
+    // NHAU. Bảng 1 cho đường bộ 1 bước/2 xăng còn đồng bằng 2 bước/1 xăng — đường
+    // đi NHANH nhưng TỐN XĂNG GẤP BỐN. Nên tuyến ngắn nhất theo bước lại đắt nhất
+    // theo xăng, và ngược lại. Một ma trận vô hướng duy nhất KHÔNG thể làm xấp xỉ
+    // cho hàm mục tiêu thật; theo bước thì giết bản đồ eo hẹp xăng, theo xăng thì
+    // mất lợi ở bản đồ dư xăng.
+    //
+    // Đó cũng là lý do bản gốc dùng thẳng bộ định tuyến (vốn xử lý cả hai chiều)
+    // thay vì ma trận khoảng cách — lựa chọn thiết kế đó ĐÚNG, không phải làm ẩu.
+    // Muốn đi tiếp thì phải là xấp xỉ HAI CHIỀU (bước và xăng), không phải một số.
     const int kTries = 12;
     for (int t = 0; t < kTries; ++t) {
         if (std::chrono::steady_clock::now() >= ctx.deadline) break;
