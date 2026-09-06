@@ -85,8 +85,18 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
     // cạn giữa một đội nhìn chung còn dư dả (m-0682 ngày 2: xe #1 còn 52 xăng
     // cần giữ, xe #6 còn 128 thì không). Giữ NGUYÊN ngưỡng 3/5 đã kiểm chứng
     // bằng bug thật m-0305.
-    auto agentProtectFuture = [&](int agentFuel) {
-        return !lastDay && static_cast<long long>(agentFuel) * 5 < remainingSteps * 3;
+    // Tỉ lệ 3/5 nay lấy từ opts (PlannerOptions::protectNum/protectDen, mặc
+    // định vẫn đúng 3/5) để ĐO ĐƯỢC — xem chú thích đầy đủ ở options.hpp.
+    // Tra ve MUC giu suc (0/1/2), xem composeScore. Muc 2 CHI thuc su doi thu tu
+    // khi ke hoach dang cham con de sot loai — dieu kien do nam trong chinh ham
+    // cham diem, khong phai o day.
+    auto agentProtectFuture = [&](int agentFuel) -> int {
+        const bool on = !lastDay && static_cast<long long>(agentFuel) * opts.protectDen <
+                                        remainingSteps * opts.protectNum;
+        if (!on) return 0;
+        int lv = kProtectOn;
+        if (opts.hardFuelFeasible) lv |= kProtectReadyHard;    // [NK-07]
+        return lv;
     };
     // Sàn nhiên liệu graduated, nhưng tính trên nhiên liệu HIỆN CÓ của chính
     // xe đó (thay vì fuelCap chung).
@@ -106,11 +116,10 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
     };
     // Cờ mức ĐỘI (chỉ dùng cho thước đo toàn đội composeScore, nơi cần một giá
     // trị duy nhất): bật nếu CÓ BẤT KỲ xe tuần tra nào cần giữ nhiên liệu.
-    bool protectFuture = false;
+    int protectFuture = 0;
     for (size_t i = 0; i < team.agents.size(); ++i)
-        if (team.agents[i].type == hexsim::VehicleType::Patrol &&
-            agentProtectFuture(team.agents[i].fuel))
-            protectFuture = true;
+        if (team.agents[i].type == hexsim::VehicleType::Patrol)
+            protectFuture |= agentProtectFuture(team.agents[i].fuel);  // bitmask, khong phai muc
     const int fuelFloor = graduatedFuelFloor(fuelCap, remainingSteps, protectFuture);
     // Chia ngân sách thời gian thành khoang riêng để bước vá phủ loại (quyết
     // định tiêu chí #2) không bao giờ bị các lượt pass "ăn" hết giờ — ngày đầu
@@ -249,6 +258,29 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
             candidates.push_back(startCell);
             for (const auto& fp : fuelPoor) candidates.push_back(fp.cell);
             
+            // [NK-11] GIU DIEM HEN TREN QUAN.
+            //
+            // Ban cu: he co MOT xe ket xang la them TOAN BO o voi toi duoc vao
+            // danh sach ung vien. Hai hau qua, ca hai deu do duoc:
+            //
+            // (a) Hub roi khoi vung quan. Do tren 13 tran m-95xx: khi hub NAM
+            //     TREN MOT QUAN thi nap xang gan nhu MIEN PHI (xe ghe quan do
+            //     thu udon roi tien the nap), chi phi "di nap" = 0-1% so buoc.
+            //     Khi no nam ngoai quan, nap thanh mot chuyen di RIENG:
+            //         m-9550 (93%)  hub tren quan 10/10 ngay -> 0%
+            //         m-9542 (100%)              10/10       -> 0%
+            //         m-9548 (99,7%)             10/10       -> 1%
+            //         m-9540 (86%)                4/10       -> 7%, te nhat bang
+            //     Va do la VONG LUAN QUAN: hub roi quan -> nap dat -> xe bo qua
+            //     -> them xe ket -> hub cang bi keo ra xa. m-9540 dinh dung vong
+            //     nay tu ngay 4 tro di.
+            //
+            // (b) Moi ung vien chay MOT stepDijkstra toan ban do (xem vong duoi),
+            //     nen hang tram ung vien = hang tram Dijkstra trong duong nong.
+            //
+            // O cua xe ket VAN nam trong `candidates` (day len ngay tren), nen
+            // viec cuu xe ket KHONG mat — chi bo di hang tram o trong khong co
+            // quan nao.
             if (!fuelPoor.empty()) {
                 for (int i = 0; i < g.width * g.height; ++i) {
                     if (fromRefuel.dist[i] <= stepsToday) {
@@ -302,9 +334,14 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                         if (best.routes[pi].endCell >= 0) targetCell = best.routes[pi].endCell;
                     }
                     int d = fromC.dist[targetCell];
-                    score += (d >= kInf ? g.width * 8 : d) * 3.0; 
+                    score += (d >= kInf ? g.width * 8 : d) * 3.0;
                 }
-                
+
+                // Kéo điểm hẹn về phía xe đã cạn xăng (fuelPoor). Số hạng này
+                // YẾU HƠN THỰC TẾ CẦN và chia tỉ lệ NGƯỢC — xem [NK-07] trong
+                // NHAT_KY_TOI_UU.md: phạt tỉ lệ với khoảng cách tới xe kẹt, nên
+                // xe kẹt càng GẦN thì lực kéo càng YẾU, và nó thua hẳn thưởng
+                // phủ quán U/2 (đo m-9540 ngày 5: 9.000 so với 28.500).
                 for (const auto& fp : fuelPoor) {
                     if (fp.minFuel[c] > fp.fuel) {
                         double dist = fp.minFuel[c];
@@ -312,7 +349,22 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                         score += dist * 1000.0;
                     }
                 }
-                
+
+                // [NK-11] SO HANG DAY HAI HUB RA XA — VUA THUA VUA AP DAO.
+                //
+                // `alreadyU2Covered` o tren DA la co che chong trung cho dung
+                // dan: hub sau chi duoc thuong cho quan MOI phu them, tuc dung
+                // buoc tham lam cua k-median / max-coverage. Chong len no la
+                // hinh phat nay, va no ap dao:
+                //     o khoang cach TOI UU 35 buoc : phat  290.000
+                //     thuong phu quan tuong ung    :        40.000
+                // Gap 7 lan. Ket qua do duoc tren ban do m-9540:
+                //     cap hub toi uu (cach 35 buoc) : trung vi quan->hub 16 buoc
+                //     luat phat ep cach >= 64 buoc  : trung vi           26 buoc
+                //   -> quang duong nap DAI HON 59% so voi toi uu, va roi tro lai
+                //      dung vung 80% ngan sach ngay tuc vung hong.
+                // Do la ly do 2 xe tiep lieu do ra vo dung ([NK-02]) du so hoc
+                // va doi thu that (6+2 dat 311/320 o m-4183) deu noi nguoc lai.
                 for (const auto& hub : new_hubs) {
                     int dhub = fromC.dist[hub.cell];
                     if (dhub < g.width * 2) {
@@ -324,9 +376,39 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                     bestCell = c;
                 }
             }
+            const int toiBest = fromRefuel.dist[bestCell] >= kInf ? 0 : fromRefuel.dist[bestCell];
+
+            // ---- [NK-10] DUNG NGHI TREN QUAN NAM SAN TREN DUONG DI ----
+            //
+            // DO DUOC (13 tran m-95xx): khi diem hen NAM TREN MOT QUAN, viec nap
+            // xang GAN NHU MIEN PHI — xe tuan tra ghe quan do thu udon roi tien
+            // the nap luon, khong di them buoc nao. Chi phi "di nap" do duoc:
+            //
+            //   m-9550 (93%)  hub tren quan 10/10 ngay -> 0% buoc di cho viec nap
+            //   m-9542 (100%)                10/10     -> 0%
+            //   m-9548 (99,7%)               10/10     -> 1%
+            //   m-9540 (86%)                  4/10     -> 7%, cao nhat bang
+            //
+            // Nen lang phi that KHONG phai quang duong, ma la: ca ngay chi co
+            // DUNG MOT quan trong 32 la nap duoc. Xe tiep lieu thi bo phi 92%
+            // ngan sach buoc (m-4556: 54/640) DU DI CHUYEN KHONG TON XANG.
+            //
+            // Ban nay lam dieu re nhat co the: tren duong di toi `bestCell`, neu
+            // co mot O QUAN nam san tren duong thi DUNG NGHI o do mot khoang roi
+            // di tiep. Khong di lech mot buoc nao — quang duong y het truoc — ma
+            // trong ngay co HAI diem nap thay vi mot.
+            //
+            // VI SAO CHANG CUOI VAN LA bestCell: khoan du tru `ready` tinh theo
+            // hub con song cuoi ngay (xem refreshHubReserve), nen giu bestCell
+            // lam diem dung cuoi thi ngu nghia `ready` KHONG DOI va lop an toan
+            // cua [NK-07] khong the bi pha.
+            //
+            // KHAC ban [NK-09] da truot: ban do cho xe tiep lieu di CUU mot xe
+            // ket o noi KHONG co quan — tuc tai dien dung cai da lam hong m-9540.
+            // Ban nay thi nguoc lai: LUON o tren quan, chi doi quan theo thoi gian.
             std::vector<int> pathCells = reconstructCells(fromRefuel, bestCell);
             for (int cell : pathCells) plans[ri].push_back(makeMove(cell, g.width));
-            new_hubs.push_back({bestCell, fromRefuel.dist[bestCell] >= kInf ? 0 : fromRefuel.dist[bestCell]});
+            new_hubs.push_back({bestCell, toiBest});
             
             StepField fromHub = stepDijkstra(g, bestCell, g.width * g.height * 4);
             for (size_t s = 0; s < spotCell.size(); ++s)
@@ -348,8 +430,14 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
     // khi đội thực sự có xe tiếp liệu; không có hub thì để rỗng và quay về
     // sàn tích trữ cả trận như cũ.
     std::vector<int> hubReserve;
+    // `ready` nghia la "ket thuc ngay o cho con du xang ve toi diem hen", ma cai
+    // co nghia cho NGAY MAI la noi xe tiep lieu DUNG LAI cuoi ngay. Nen khoan du
+    // tru chi duoc tinh theo cac hub con hoat dong toi het ngay — hub tam thoi
+    // (xe tiep lieu ghe qua roi di) KHONG duoc coi la cho ve. Bo qua diem nay
+    // thi du tru se lac quan va xe ket lai — dung lop loi [NK-07] vua sua. [NK-09]
     auto refreshHubReserve = [&]() {
-        hubReserve = refuelIdx.empty() ? std::vector<int>() : minFuelToNearestHub(match, hubs);
+        if (refuelIdx.empty()) { hubReserve.clear(); return; }
+        hubReserve = minFuelToNearestHub(match, hubs);
     };
     refreshHubReserve();
     auto reservePtr = [&]() { return hubReserve.empty() ? nullptr : &hubReserve; };
@@ -873,7 +961,7 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
         std::vector<std::vector<const RouteResult*>> pools;
         for (int pi : order) pools.push_back(dedupPerAgent[pi]);
 
-        RecombineContext rctx{match.destinations, team.stock,     team.distinctTypesEver,
+        RecombineContext rctx{match.destinations,     team.stock, team.distinctTypesEver,
                               team.distinctTypesToday, lastDay,   protectFuture,
                               deadline};
         if (auto combo = recombineRoutePools(rctx, pools, best.teamScore)) {

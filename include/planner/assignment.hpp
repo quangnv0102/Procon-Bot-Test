@@ -47,12 +47,58 @@ inline std::vector<hexsim::VehicleType> chooseAssignment(
     }
     std::sort(central.begin(), central.end());
 
+    // ---- CHỌN XE TIẾP LIỆU BẰNG k-MEDIAN THAM LAM, KHÔNG PHẢI TOP-k CỦA 1-MEDIAN ----
+    //
+    // BUG THẬT (2026-09-01). Bản cũ lấy `refuels` xe đầu bảng `central`, tức
+    // lấy k nghiệm tốt nhất của bài toán MỘT điểm hẹn. Đúng khi k=1, SAI hẳn
+    // khi k>=2: k xe trung tâm nhất gần như luôn CHỤM VÀO NHAU quanh trọng tâm
+    // bản đồ, nên hai điểm hẹn trùng chỗ = gần như chỉ có một.
+    //
+    // Đo trên chính fixture thật:
+    //   m-4183: hai xe trung tâm nhất ở ô 368 và 370 — CÁCH NHAU 2 Ô
+    //   m-4556: ô 714 và 789 — cách nhau 12 ô
+    // trong khi bản đồ 32x32 cần hai điểm hẹn cách nhau ~21-32 ô mới phủ được
+    // hai vùng. Khoảng cách trung bình giữa các điểm xuất phát là 15-18 ô, tức
+    // luật cũ chọn ra cặp GẦN NHAU HƠN cả cặp ngẫu nhiên.
+    //
+    // Hậu quả về mặt ĐO ĐẠC (nghiêm trọng hơn cả hậu quả trong trận): mọi phép
+    // A/B so "1 xe tiếp liệu" với "2 xe tiếp liệu" đều thử phương án 2 xe ở
+    // DẠNG TỆ NHẤT của nó, nên kết luận "2 xe tệ hơn" không có giá trị. Đúng
+    // trận m-4183 có một đội dùng 6 tuần tra + 2 tiếp liệu và đạt 311/320 tiêu
+    // chí #2, trong khi ta được 134.
+    //
+    // Thay bằng k-median tham lam chuẩn: mỗi lượt chọn xe làm GIẢM NHIỀU NHẤT
+    // tổng khoảng cách từ mỗi quán tới điểm hẹn GẦN NHẤT. Với k=1 nó cho đúng
+    // xe mà luật cũ cho (cùng là 1-median) nên KHÔNG đổi hành vi ở cấu hình đã
+    // kiểm chứng; chỉ k>=2 mới khác.
     auto kindsFor = [&](int refuels) {
         std::vector<hexsim::VehicleType> kinds(agents, hexsim::VehicleType::Patrol);
-        for (int r = 0; r < refuels && r < agents - 1; ++r)
-            kinds[central[r].second] = hexsim::VehicleType::Refuel;
+        const int maxPick = std::min(refuels, std::max(0, agents - 1));
+        std::vector<long long> nearest(destinations.size(),
+                                       std::numeric_limits<long long>::max() / 4);
+        for (int r = 0; r < maxPick; ++r) {
+            int pick = -1;
+            long long pickSum = std::numeric_limits<long long>::max();
+            for (int i = 0; i < agents; ++i) {
+                if (kinds[i] == hexsim::VehicleType::Refuel) continue;
+                long long sum = 0;
+                for (size_t d = 0; d < destinations.size(); ++d)
+                    sum += std::min(nearest[d], static_cast<long long>(
+                                                    hex::hexDistance(starts[i], destinations[d].pos)));
+                if (sum < pickSum) {
+                    pickSum = sum;
+                    pick = i;
+                }
+            }
+            if (pick < 0) break;
+            kinds[pick] = hexsim::VehicleType::Refuel;
+            for (size_t d = 0; d < destinations.size(); ++d)
+                nearest[d] = std::min(nearest[d], static_cast<long long>(hex::hexDistance(
+                                                      starts[pick], destinations[d].pos)));
+        }
         return kinds;
     };
+    (void)central;  // giữ lại bảng để dễ đối chiếu khi gỡ lỗi; k-median ở trên không dùng
     // Tính opts MỘT LẦN theo tổng số xe CỐ ĐỊNH (không theo patrolCount của
     // từng ứng viên) — dùng CHUNG cho mọi ứng viên số xe tiếp liệu được so
     // sánh bên dưới. Bug thật (BTC, 2026-07-28, phát hiện qua so sánh trận

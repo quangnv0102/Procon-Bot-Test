@@ -32,11 +32,19 @@ using Score = std::array<long long, 6>;
 
 // Thước đo toàn đội DUY NHẤT, đúng thứ tự tiêu chí mục 9 (mọi nơi — pass,
 // recombine, bound — phải chấm cùng một thước để so sánh có nghĩa).
+// `protectFuture` la BITMASK, khong phai muc:
+//   kProtectOn        (1) — bat che do giu suc (xang mong so voi hanh trinh con lai)
+//   kProtectReadyHard (4) — `ready` xep DAU BANG   [NK-07], chi ap o routeScore
+// (bit 2 tung la kProtectFuelFirst [NK-06] — da do ra hai o tran kich tran va
+//  bi xoa 2026-09-07; giu trong so de khong doc nham log/chan doan cu.)
+inline constexpr int kProtectOn = 1;
+inline constexpr int kProtectReadyHard = 4;
+
 inline Score composeScore(long long newMatch, long long newDaily, long long pieces,
-                          long long ready, long long fuel, bool lastDay, bool protectFuture) {
+                          long long ready, long long fuel, bool lastDay, int protectFuture) {
     if (lastDay) return {newMatch, newDaily, pieces, fuel, 0, 0};
-    if (protectFuture) return {newMatch, newDaily, ready, pieces, fuel, 0};
-    return {newMatch, newDaily, pieces, ready, fuel, 0};
+    if (!(protectFuture & kProtectOn)) return {newMatch, newDaily, pieces, ready, fuel, 0};
+    return {newMatch, newDaily, ready, pieces, fuel, 0};
 }
 
 // Sàn nhiên liệu GRADUATED thay vì bậc thang cố định (BTC, 2026-07-28, đối
@@ -51,7 +59,7 @@ inline Score composeScore(long long newMatch, long long newDaily, long long piec
 // -> sàn tự nới lỏng về cuối trận mà không cần thêm state lịch sử nhiên liệu
 // đã tiêu ngày trước. Tách hàm riêng để test được trực tiếp (không cần dựng
 // cả Match/planTeamDay).
-inline int graduatedFuelFloor(int fuelCap, long long remainingSteps, bool protectFuture) {
+inline int graduatedFuelFloor(int fuelCap, long long remainingSteps, int protectFuture) {
     if (!protectFuture) return 0;
     const double target = 3.0 / 5.0;
     const double r =

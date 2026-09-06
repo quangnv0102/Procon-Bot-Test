@@ -45,6 +45,14 @@ namespace hexplanner {
 
 // Hub nạp nhiên liệu: ô mà một xe tiếp liệu sẽ đậu, active từ bước `from` (đã
 // tính thời gian nó di chuyển tới nơi) cho tới hết ngày.
+//
+// CANH BAO neu sau nay cho xe tiep lieu DI CHUYEN trong ngay: mo hinh nay khong
+// dien dat noi viec no ROI DI, nen bo lap ke hoach se tin rang o cu VAN nap
+// duoc — xe tuan tra lap ke hoach nap o noi khong con ai, roi ket lai. Da tung
+// mat 3 ngay o m-3515 vi dung lop loi do. Muon lam thi phai them moc KET THUC
+// cho hub VA sua `RouteTable` (no chot `mask` tai luc truy van, nen mot tuyen
+// co the duoc tinh nap o hub se dong cua truoc khi xe toi). `validatePlan` da
+// dung khoang [den, roi) that su nen no se bat duoc, nhung bang cach LOAI tuyen.
 struct HubWindow {
     int cell = -1;
     int from = 0;

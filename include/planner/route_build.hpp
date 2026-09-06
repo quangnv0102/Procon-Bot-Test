@@ -51,7 +51,7 @@ struct BeamContext {
     int budgetSteps;
     int fuelFloor;
     bool lastDay;
-    bool protectFuture;
+    int protectFuture;  // 0/1/2 — xem composeScore
     std::chrono::steady_clock::time_point deadline;
     // Xăng tối thiểu để từ mỗi ô về tới hub gần nhất (minFuelToNearestHub).
     // nullptr khi đội KHÔNG có xe tiếp liệu — khi đó quay về dùng fuelFloor.
@@ -186,8 +186,36 @@ inline void collectAlongPath(const BeamContext& ctx, const std::vector<int>& led
 inline Score routeScore(const BeamContext& ctx, int newMatch, int newDaily, int pieces, bool ready,
                         int fuel, int t) {
     if (ctx.lastDay) return {newMatch, newDaily, pieces, -t, 0, 0};
-    if (ctx.protectFuture) return {newMatch, newDaily, ready ? 1 : 0, pieces, fuel, -t};
-    return {newMatch, newDaily, pieces, ready ? 1 : 0, fuel, -t};
+    if (!(ctx.protectFuture & kProtectOn))
+        return {newMatch, newDaily, pieces, ready ? 1 : 0, fuel, -t};
+
+    // ---- [NK-07] KHA THI NHIEN LIEU LA RANG BUOC, KHONG PHAI SO HANG ----
+    //
+    // `ready` = "ket thuc ngay o cho con du xang ve toi diem hen". Trong moi
+    // cong thuc chuan cua lop bai toan nay (multiple-depot fuel-constrained VRP
+    // arXiv:1508.05968, Green VRP with alternative fuel stations, FCURP-MRS
+    // arXiv:1805.04417) dieu kien "khong xe nao can xang tren duong di" la RANG
+    // BUOC CUNG cua bai toan, khong bao gio la mot so hang trong ham muc tieu.
+    //
+    // O day no dang la khoa xep hang, va nam DUOI `newDaily`. Hau qua do duoc
+    // tren tran that m-9540: ngay 3 xe 7 di tu o 94 (29 xang) toi o 825, ket
+    // thuc voi 1 XANG o noi can 9 xang moi ve duoc hub, roi NAM CHET NGAY 4->9.
+    // Doi mot loai hom nay lay ~20-25 diem tieu chi #2 cua nhung ngay sau.
+    // Cung dau vet o m-9551 (xe 7 bon ngay, xe 3 hai ngay).
+    //
+    // Xep `ready` LEN DAU BANG bien no thanh rang buoc cung theo dung nghia tu
+    // dien: moi lo trinh kha thi thang moi lo trinh bat kha thi, bat ke no phu
+    // them bao nhieu loai. Va no TU CO DUONG LUI — khi xe khong con lo trinh
+    // kha thi nao thi ca hai deu ready=0 va thu tu cu tiep tuc phan xu, khong
+    // can code loc rieng, khong the lam xe dung im vi "khong tim duoc gi hop le".
+    //
+    // KHONG dung o beamScore (cat tia tang trung gian): lan thu 2026-08-17 da
+    // gop nguong vao requiredFuelReserve nen no ap ca luc cat tia, lam beam uu
+    // tien nhanh nhieu xang o MOI tang -> tuyen nong di -> hong ngay (m-2893
+    // 538->532, m-2160 448->439). Chi ap o khau KET THUC lo trinh.
+    if (ctx.protectFuture & kProtectReadyHard)
+        return {ready ? 1 : 0, newMatch, newDaily, pieces, fuel, -t};
+    return {newMatch, newDaily, ready ? 1 : 0, pieces, fuel, -t};
 }
 
 // Đánh giá một node như một lộ trình hoàn chỉnh: hoặc dừng tại chỗ, hoặc (nếu

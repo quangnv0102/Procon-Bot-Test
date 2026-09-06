@@ -34,6 +34,7 @@
 #include <ctime>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -266,18 +267,37 @@ struct Bot {
 
         if (config.refuelCount >= 0) {
             kinds.assign(setup.starts.size(), hexsim::VehicleType::Patrol);
-            // Ép số lượng: chọn agent trung tâm nhất làm tiếp liệu (như planner).
-            std::vector<std::pair<long long, int>> central;
-            for (size_t i = 0; i < setup.starts.size(); ++i) {
-                long long sum = 0;
-                for (const auto& d : setup.destinations)
-                    sum += hex::hexDistance(setup.starts[i], d.pos);
-                central.push_back({sum, static_cast<int>(i)});
+            // k-MEDIAN THAM LAM — phai GIONG HET chooseAssignment::kindsFor.
+            //
+            // Ban cu o day lay k xe "trung tam nhat", tuc k nghiem tot nhat cua
+            // bai toan MOT diem hen. Dung khi k=1, sai han khi k>=2: o m-4183 no
+            // chon hai xe CACH NHAU 2 O. [NK-05] da sua o assignment.hpp va
+            // tools/selfplay_setup.cpp nhung BO SOT ban sao nay — nghia la ep
+            // --refuel-count trong tran that se chay mot luat KHAC voi luat ma
+            // cong cu do dang do. Xem NHAT_KY_TOI_UU.md [NK-05].
+            const int maxPick =
+                std::min(config.refuelCount, static_cast<int>(setup.starts.size()) - 1);
+            std::vector<long long> nearest(setup.destinations.size(),
+                                           std::numeric_limits<long long>::max() / 4);
+            for (int r = 0; r < maxPick; ++r) {
+                int pick = -1;
+                long long pickSum = std::numeric_limits<long long>::max();
+                for (size_t i = 0; i < setup.starts.size(); ++i) {
+                    if (kinds[i] == hexsim::VehicleType::Refuel) continue;
+                    long long sum = 0;
+                    for (size_t d = 0; d < setup.destinations.size(); ++d)
+                        sum += std::min(nearest[d],
+                                        static_cast<long long>(hex::hexDistance(
+                                            setup.starts[i], setup.destinations[d].pos)));
+                    if (sum < pickSum) { pickSum = sum; pick = static_cast<int>(i); }
+                }
+                if (pick < 0) break;
+                kinds[pick] = hexsim::VehicleType::Refuel;
+                for (size_t d = 0; d < setup.destinations.size(); ++d)
+                    nearest[d] = std::min(nearest[d],
+                                          static_cast<long long>(hex::hexDistance(
+                                              setup.starts[pick], setup.destinations[d].pos)));
             }
-            std::sort(central.begin(), central.end());
-            for (int r = 0; r < config.refuelCount &&
-                            r < static_cast<int>(setup.starts.size()) - 1; ++r)
-                kinds[central[r].second] = hexsim::VehicleType::Refuel;
         } else {
             // NGÂN SÁCH MÔ PHỎNG THỬ = ĐÚNG BẰNG NGÂN SÁCH NGÀY THẬT (trong
             // giới hạn cửa sổ trước trận). Bug thật, đo trên 4 bản đồ THẬT

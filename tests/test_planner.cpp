@@ -323,7 +323,7 @@ static void testRecombineBeatsGreedy() {
 
     std::vector<std::vector<const RouteResult*>> pools = {{&xy}, {&y, &z}};
     hexplanner::detail::RecombineContext ctx{
-        dests, stock, ever, today, /*lastDay=*/true, /*protectFuture=*/false,
+        dests, stock, ever, today, /*lastDay=*/true, /*protectFuture=*/0,
         std::chrono::steady_clock::now() + std::chrono::seconds(1)};
 
     // Incumbent = greedy (A={X,Y}, B={Y}): Y trùng bị cap -> 2 loại, 2 phần.

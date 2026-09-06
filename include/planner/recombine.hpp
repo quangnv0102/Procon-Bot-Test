@@ -42,7 +42,7 @@ struct RecombineContext {
     const std::set<int>& everBrands;    // loại đã thu cả trận
     const std::set<int>& todayBrands;   // loại đã thu hôm nay (trước khi plan)
     bool lastDay;
-    bool protectFuture;
+    int protectFuture;  // bitmask — xem composeScore
     std::chrono::steady_clock::time_point deadline;
 };
 
@@ -119,8 +119,8 @@ inline std::optional<RecombineResult> recombineRoutePools(
             return;
         }
         if (k == P) {
-            Score score = composeScore(newMatch, newDaily, pieces, ready, fuel, ctx.lastDay,
-                                       ctx.protectFuture);
+            Score score = composeScore(
+                newMatch, newDaily, pieces, ready, fuel, ctx.lastDay, ctx.protectFuture);
             Score target = best ? best->score : incumbent;
             if (score > target) best = RecombineResult{choice, score};
             return;

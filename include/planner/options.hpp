@@ -90,6 +90,65 @@ struct PlannerOptions {
     int passTimeShare = 30;
     int repairTimeShare = 50;
     int lnsEndShare = 88;
+
+    // Ngưỡng "giữ sức" (agentProtectFuture): bật chế độ giữ nhiên liệu khi
+    //     xăng_xe * protectDen  <  bước_còn_lại_cả_trận * protectNum
+    // Mặc định 3/5 GIỮ NGUYÊN hành vi đã kiểm chứng bằng hai bug thật (m-0305,
+    // m-0682) — đây chỉ là biến hằng số vốn nằm rải trong code thành tham số ĐO
+    // ĐƯỢC, không đổi mặc định.
+    //
+    // VÌ SAO CẦN ĐO: ở lớp trận 64 bước / xăng 64 / 32 quán, ngưỡng này BẬT ở
+    // MỌI ngày không phải ngày cuối (64*5=320 < 640*3=1920 ngay từ ngày 0), nên
+    // nó là một hằng số chứ không còn là cơ chế phân biệt. Hệ quả đo được trên
+    // 4 fixture thật (m-4344/4358/4475/4556, ngân sách thật 14,65s/ngày):
+    //
+    //   ngày CUỐI (protect TẮT vì lastDay)  phủ 32/32 loại với 244-282 xăng
+    //   ngày GIỮA (protect BẬT)             phủ 22-29 loại với 199-372 xăng
+    //
+    // tức nhiều ngày giữa có NHIỀU xăng hơn ngày cuối mà phủ ÍT loại hơn. Cơ
+    // chế: protect bật thì composeScore/routeScore xếp `ready` ("còn đủ xăng về
+    // tới hub") LÊN TRÊN `pieces`, nên beam bỏ tuyến phủ thêm loại để lấy tuyến
+    // kết thúc gần hub. Chênh lệch ~5-12 loại/ngày x 8 ngày = 40-100 điểm tiêu
+    // chí #2 — đúng cỡ khoảng cách tới đối thủ đạt 311/320 ở m-4183.
+    //
+    // ĐÃ THỬ VÀ BÁC BỎ (2026-09-01): NỚI ngưỡng xuống 1/10 (tức gần như tắt
+    // chế độ giữ xăng ở hai phần ba cuối trận), đúng theo suy luận "ngày cuối
+    // làm được thì ngày giữa cũng làm được".
+    //   tools/ab.sh, 8 fixture 64 bước THẬT (m-4183..4556) x 3 seed, ghép cặp,
+    //   ngân sách thật 14,65s/ngày, n=24 cặp:
+    //     LOẠI/ngày  −40,7 (t=−7,37)  B thắng 3 / thua 21
+    //     PHẦN       −72,6 (t=−8,41)  B thắng 2 / thua 22
+    // Sập đúng như lo ngại: xe tiêu sạch rồi nằm chết, mất luôn những ngày sau.
+    //
+    // CÙNG ĐỢT, cũng ĐÃ THỬ VÀ BÁC BỎ: nâng lên 2 xe tiếp liệu (đối thủ đạt
+    // 311/320 ở m-4183 dùng đội hình 6+2, nên đây là giả thuyết có căn cứ).
+    //   cùng bàn đo, n=24 cặp:
+    //     LOẠI/ngày  +5,6 (t=+1,64)  → KHÔNG đủ bằng chứng
+    //     PHẦN      −34,2 (t=−8,11)  → chắc chắn tệ hơn
+    //
+    // KẾT LUẬN của hai phép đo đó: khoảng trống 40-100 điểm tiêu chí #2 KHÔNG
+    // lấy được bằng cách chỉnh lượng xăng (nới ngưỡng) hay đổi số xe tiếp liệu.
+    // Nó nằm ở RÀNG BUỘC KẾT THÚC NGÀY: ngày cuối bot phủ 32/32 chỉ vì không
+    // phải kết thúc trong tầm với của hub. Mà xe tiếp liệu — thứ tạo ra ràng
+    // buộc đó — chỉ dùng 8% ngân sách bước của nó (đo trên m-4556: 54/640 bước,
+    // đứng im trọn 6/10 ngày) DÙ DI CHUYỂN KHÔNG TỐN XĂNG. Hướng còn lại chưa
+    // thử: cho xe tiếp liệu ĐI GẶP xe tuần tra (điểm hẹn di động, §6.4 của
+    // HEXUDON_BOT_SPEC.md) thay vì bắt xe tuần tra quay về chỗ nó đậu.
+    int protectNum = 3;
+    int protectDen = 5;
+
+
+    // [NK-07] Xep `ready` ("con du xang ve toi diem hen") LEN DAU thuoc do lo
+    // trinh — bien kha thi nhien lieu tu SO HANG thanh RANG BUOC. Xem cat nghia
+    // day du tai routeScore va muc NK-07 trong NHAT_KY_TOI_UU.md.
+    // BAT MAC DINH 2026-09-04 sau ba phep do doc lap, khong cai nao am:
+    //   5 tran moi co xe nam chet (n=15) : LOAI +3,87 (t=3,59), phan trung tinh
+    //   8 ban do 64 buoc cu    (n=24)    : LOAI +6,29 (t=2,43), PHAN +7,42 (t=2,08)
+    //   4 tran da kich tran    (n=12)    : LOAI 0,00 (12/12 cap giong het) — khong dong toi
+    // Xem [NK-07] trong NHAT_KY_TOI_UU.md. Dat false de quay lai hanh vi cu.
+    bool hardFuelFeasible = true;
+
+
 };
 
 // Tự suy beamWidth/pathBranch/poolCap/ruinMax/assignBudgetMs từ QUY MÔ THẬT
