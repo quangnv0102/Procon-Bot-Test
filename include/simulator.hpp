@@ -60,6 +60,8 @@ struct TeamState {
 
     std::set<std::pair<int, int>> visitedTodayByAgentDest;  // (agentId, destIndex), reset mỗi ngày
     std::set<int> distinctTypesToday;                        // reset mỗi ngày
+    long long fuelDelivered = 0;
+    long long refuelEvents = 0;
 
 private:
     friend struct Match;
@@ -231,7 +233,13 @@ struct Match {
                         team.agents.begin(), team.agents.end(), [&](const AgentState& other) {
                             return other.type == VehicleType::Refuel && other.pos == agent.pos;
                         });
-                    if (refuelPresent) agent.fuel = fuelCapacity;
+                    if (refuelPresent) {
+                        if (agent.fuel < fuelCapacity) {
+                            team.fuelDelivered += fuelCapacity - agent.fuel;
+                            ++team.refuelEvents;
+                        }
+                        agent.fuel = fuelCapacity;
+                    }
                 }
             }
         }

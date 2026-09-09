@@ -113,6 +113,89 @@ inline std::vector<int> minFuelToNearestHub(const hexsim::Match& match,
     return dist;
 }
 
+// ---- GIÁ TRỊ NGÀY MAI CỦA MỘT CHỖ ĐỨNG (Đ4) ----
+//
+// Thước đo hiện tại chấm một ngày bằng "hôm nay được gì", còn cả tương lai gói
+// trong ĐÚNG MỘT BIT: `ready` = "còn đủ xăng về tới điểm hẹn". Đó là xấp xỉ hàm
+// giá trị thô nhất có thể — nhị phân, và không phân biệt nổi một xe kết thúc
+// giữa vùng dày quán với một xe kết thúc ở góc bản đồ, miễn cả hai cùng về được.
+//
+// `fuel` (khoá kế tiếp) là proxy cho "mai làm được bao nhiêu", nhưng nó bỏ qua
+// VỊ TRÍ. Bảng dưới thay proxy đó bằng thứ nó muốn xấp xỉ: **số LOẠI mà xe đứng
+// ở ô `c` với `f` xăng còn với tới được**. Cùng đơn vị với tiêu chí #2.
+//
+// Cách tính: mỗi loại một lượt Dijkstra NGƯỢC đa nguồn (nguồn = mọi quán của
+// loại đó), cho `xangToiLoai[b][c]` = xăng ít nhất để từ `c` tới một quán của
+// `b`. Chi phí tính theo Ô NGUỒN (thể lệ mục 3) nên phải đi ngược, y hệt
+// `minFuelToNearestHub`. Rồi đếm theo từng mức xăng.
+//
+// Chi phí: |loại| lượt Dijkstra + |ô| × |mức| phép đếm — đo được ~12 ms/ngày ở
+// 32 loại trên lưới 32x32, tính MỘT LẦN mỗi ngày (không nằm trong vòng nóng).
+struct BangGiaTriMai {
+    static constexpr int kMuc = 9;  // 0, cap/8, 2cap/8, ... cap
+    int fuelCap = 0;
+    std::vector<std::vector<uint8_t>> soLoai;  // [mức][ô]
+
+    int muc(int fuel) const {
+        if (fuelCap <= 0) return 0;
+        int m = static_cast<int>(static_cast<long long>(std::max(0, fuel)) * (kMuc - 1) / fuelCap);
+        return std::max(0, std::min(kMuc - 1, m));
+    }
+    // Số loại xe đứng ở `cell` với `fuel` xăng còn với tới được.
+    int giaTri(int cell, int fuel) const {
+        if (soLoai.empty() || cell < 0) return 0;
+        const auto& v = soLoai[muc(fuel)];
+        return cell < static_cast<int>(v.size()) ? v[cell] : 0;
+    }
+};
+
+inline BangGiaTriMai dungBangGiaTriMai(const hexsim::Match& match) {
+    const auto& g = match.grid;
+    const int n = g.width * g.height;
+    BangGiaTriMai bang;
+    bang.fuelCap = std::max(1, match.fuelCapacity);
+    std::map<int, std::vector<int>> quanTheoLoai;
+    for (size_t i = 0; i < match.destinations.size(); ++i)
+        quanTheoLoai[match.destinations[i].franchiseId].push_back(
+            hex::offsetToIndex(match.destinations[i].pos, g.width));
+    bang.soLoai.assign(BangGiaTriMai::kMuc, std::vector<uint8_t>(n, 0));
+
+    std::vector<int> dist(n);
+    for (const auto& [loai, quan] : quanTheoLoai) {
+        (void)loai;
+        std::fill(dist.begin(), dist.end(), kInf);
+        std::priority_queue<std::pair<int, int>, std::vector<std::pair<int, int>>,
+                            std::greater<>> pq;
+        for (int c : quan) {
+            if (c < 0 || c >= n || !hexpath::moveCostOf(g.cells[c]).passable) continue;
+            if (dist[c] != 0) { dist[c] = 0; pq.push({0, c}); }
+        }
+        while (!pq.empty()) {
+            auto [d, cell] = pq.top();
+            pq.pop();
+            if (d != dist[cell]) continue;
+            for (const auto& no : hex::neighbors(hex::indexToOffset(cell, g.width), g.width,
+                                                 g.height)) {
+                const int u = hex::offsetToIndex(no, g.width);
+                hexpath::MoveCost mc = hexpath::moveCostOf(g.cells[u]);
+                if (!mc.passable) continue;
+                // Chiều xuôi là u -> cell, tốn nhiên liệu của u.
+                if (d + mc.fuel < dist[u]) {
+                    dist[u] = d + mc.fuel;
+                    pq.push({dist[u], u});
+                }
+            }
+        }
+        for (int m = 0; m < BangGiaTriMai::kMuc; ++m) {
+            const int xang = static_cast<int>(static_cast<long long>(bang.fuelCap) * m /
+                                              (BangGiaTriMai::kMuc - 1));
+            for (int c = 0; c < n; ++c)
+                if (dist[c] <= xang && bang.soLoai[m][c] < 255) ++bang.soLoai[m][c];
+        }
+    }
+    return bang;
+}
+
 inline std::vector<int> minFuelDijkstra(const hexsim::Match& match, int start) {
     const auto& g = match.grid;
     const int n = g.width * g.height;

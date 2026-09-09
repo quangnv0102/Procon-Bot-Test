@@ -288,6 +288,60 @@ inline std::vector<hexsim::VehicleType> chooseAssignment(
     // lại; cách đúng là kiểm HÌNH HỌC (quán có nằm trong tầm fuelCap/2 của
     // hub không — quy tắc U/2 đã dùng ở computeHubs), KHÔNG phải dùng lại mô
     // phỏng rẻ.
+    // ---- HAI XE TIẾP LIỆU KHI MỘT HUB KHÔNG PHỦ NỔI BẢN ĐỒ ----
+    //
+    // Công thức trên chỉ bao giờ trả về 0 hoặc 1, và chú thích ngay trên đã ghi
+    // rõ giới hạn đó: "giả định 1 xe tiếp liệu là đủ biến nhiên liệu thành vô
+    // hạn cho mọi xe thu — đúng khi mọi xe ghé được hub, chưa kiểm chứng trên
+    // bản đồ CỰC RỘNG với quán rải rác... cách đúng là kiểm HÌNH HỌC (quán có
+    // nằm trong tầm fuelCap/2 của hub không), KHÔNG phải dùng lại mô phỏng rẻ."
+    //
+    // Đây đúng là ca đó. Phép thử: với điểm hẹn tốt nhất có thể chọn, ĐẾM SỐ
+    // LOẠI không có quán nào nằm trong tầm `fuelCap/2` bước. Đo trên 32 setup
+    // thật (2026-09-07) nó tách sạch, có cả khoảng trống tự nhiên giữa 2 và 4:
+    //
+    //     0 loại ngoài tầm  -> TC2 94-100%  (16 trận: mọi trận 100/100, 64/128,
+    //                                        64/192, và 64/64 ít loại)
+    //     1-2 loại          -> hỗn hợp      (bản đồ nhỏ / ít xe)
+    //     >=4 loại          -> TC2 78-93%   (11 trận, KHÔNG trận nào đạt trần —
+    //                                        toàn bộ là lớp 64/64 với 32 loại)
+    //
+    // Đếm theo LOẠI chứ không theo QUÁN: tiêu chí #2 đếm loại, và tỉ lệ quán
+    // phủ được KHÔNG tách được lớp này (bản đồ 8 quán/64 xăng cũng chỉ phủ 88%
+    // mà đã kịch trần — thêm xe tiếp liệu ở đó chỉ tổ mất phần).
+    //
+    // ĐIỀU KIỆN SỐ TÁC NHÂN: chỉ áp khi đội có >= 8. Bớt một xe thu là mất
+    // 1/7 năng lực; ở đội 5 xe thì mất 1/4 — m-11567 có 4 loại ngoài tầm nhưng
+    // chỉ 5 tác nhân, và luật này cố ý KHÔNG đụng tới nó.
+    //
+    // Chi phí: |quán| lượt Dijkstra bán kính fuelCap/2, chạy MỘT LẦN trước
+    // trận. Bộ chọn cũ từng mô phỏng trọn cả trận cho mỗi phương án, nên đây
+    // rẻ hơn nhiều bậc.
+    if (minRefuels == 1 && agents >= 8 && !destinations.empty()) {
+        const int banKinh = std::max(0, fuelCapacity) / 2;
+        std::map<int, std::vector<int>> quanTheoLoai;
+        for (const auto& d : destinations)
+            quanTheoLoai[d.franchiseId].push_back(hex::offsetToIndex(d.pos, grid.width));
+        int itNhat = std::numeric_limits<int>::max();
+        for (const auto& d : destinations) {
+            const int c = hex::offsetToIndex(d.pos, grid.width);
+            detail::StepField f = detail::stepDijkstra(grid, c, banKinh + 1);
+            int ngoai = 0;
+            for (const auto& [loai, quan] : quanTheoLoai) {
+                (void)loai;
+                bool trong = false;
+                for (int q : quan)
+                    if (f.dist[q] <= banKinh) { trong = true; break; }
+                if (!trong) ++ngoai;
+            }
+            itNhat = std::min(itNhat, ngoai);
+            if (itNhat == 0) break;  // đã có hub phủ đủ -> không cần thử tiếp
+        }
+        // Ngưỡng 3 nằm giữa khoảng trống 2..4 của dữ liệu; mọi trận kịch trần
+        // đều có 0, mọi trận thiếu loại đều có >= 4.
+        if (itNhat >= 3) minRefuels = 2;
+    }
+
     (void)simulate;  // không còn dùng để xếp hạng
     return kindsFor(std::min(minRefuels, std::max(0, agents - 1)));
 }

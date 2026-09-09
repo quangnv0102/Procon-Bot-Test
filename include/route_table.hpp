@@ -322,28 +322,31 @@ private:
         const int cap = std::max(0, match_->fuelCapacity);
         const Labels& labels = table(mask, target);
         const auto& list = labels[fromCell];
+        struct UngVien { int steps, endFuel, idx; };
+        std::vector<UngVien> uv;
+        uv.reserve(list.size());
         for (size_t i = 0; i < list.size(); ++i) {
             const auto& lab = list[i];
             if (!lab.alive) continue;
             if (lab.steps > maxSteps) continue;
             if (lab.need > fuel) continue;  // không đủ xăng để đi cách này
-            PathOption p;
-            p.steps = lab.steps;
-            p.endFuel = lab.refilled ? cap - lab.post : fuel - lab.need;
-            p.cells = reconstruct(labels, fromCell, static_cast<int>(i));
-            if (p.cells.empty()) continue;
-            out.push_back(std::move(p));
+            uv.push_back({lab.steps, lab.refilled ? cap - lab.post : fuel - lab.need,
+                          static_cast<int>(i)});
         }
-        std::sort(out.begin(), out.end(), [](const PathOption& a, const PathOption& b) {
+        std::sort(uv.begin(), uv.end(), [](const UngVien& a, const UngVien& b) {
             if (a.steps != b.steps) return a.steps < b.steps;
             return a.endFuel > b.endFuel;
         });
-        // Lọc trội trên (bước, xăng còn) — giữ biên Pareto thật sự.
         std::vector<PathOption> keep;
         int bestFuel = -1;
-        for (auto& p : out) {
-            if (p.endFuel > bestFuel) {
-                bestFuel = p.endFuel;
+        for (const auto& u : uv) {
+            if (u.endFuel > bestFuel) {
+                bestFuel = u.endFuel;
+                PathOption p;
+                p.steps = u.steps;
+                p.endFuel = u.endFuel;
+                p.cells = reconstruct(labels, fromCell, u.idx);
+                if (p.cells.empty()) continue;
                 keep.push_back(std::move(p));
             }
         }

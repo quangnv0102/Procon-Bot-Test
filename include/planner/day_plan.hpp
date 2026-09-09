@@ -6,8 +6,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <queue>
@@ -24,6 +26,20 @@
 #include "validate.hpp"
 
 namespace hexplanner {
+
+// Trần số nhãn của bảng tra RIÊNG cho pha "cứu xe tê liệt" (2e''). Bảng chính
+// dùng mặc định 8; xem chú thích dài tại pha đó để biết vì sao chỗ này cần cao
+// hơn còn toàn cục thì KHÔNG. Đo bằng tools/do_nhan.exe: biên Pareto thật gần
+// như không bao giờ rộng quá 24 (K=48 cho kết quả y hệt K=24), nên 24 ở đây
+// tương đương "không cắt cụt".
+inline constexpr int kNhanCuuTeLiet = 24;
+
+// Số lượt pha 2e'' thực sự cứu được một xe tê liệt. Dùng để biết pha này có
+// đủ tần suất để một phép A/B nhìn thấy được hay không.
+inline long long& soLanCuuTeLiet() {
+    static long long n = 0;
+    return n;
+}
 
 // ---- Lập kế hoạch một ngày cho một đội ----
 // Nghiệm của một ngày, để lần gọi SAU nối tiếp thay vì lập lại từ đầu.
@@ -148,6 +164,12 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
         if (i < 128) spotAt[cell] = static_cast<int>(i);
     }
 
+    // Tập LOẠI udon có trên bản đồ — dùng cho bộ đếm chẩn đoán ở cuối hàm
+    // (`HEX_DBG_BOSOT`, cột LOAI_THIEU/LOAI_VOI_TOI). Tính một lần ở đây vì
+    // `match.destinations` không đổi trong ngày.
+    std::set<int> moiLoai;
+    for (const auto& d : match.destinations) moiLoai.insert(d.franchiseId);
+
     std::vector<int> patrolIdx, refuelIdx;
     for (size_t i = 0; i < team.agents.size(); ++i)
         (team.agents[i].type == hexsim::VehicleType::Patrol ? patrolIdx : refuelIdx)
@@ -249,7 +271,57 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
             // công cụ hiện có, đừng sửa mò.
             if (!canReachSpot) fuelPoor.push_back({cell, a.fuel, std::move(minFuel)});
         }
-        
+
+        // ---- KHÔNG DỜI ĐIỂM HẸN TỚI CHỖ ĐỘI KHÔNG THEO NỔI [NK-25] ----
+        //
+        // Khoản dự trữ (`hubReserve`) tính theo điểm hẹn HÔM NAY, nhưng xe chỉ
+        // DÙNG TỚI nó vào NGÀY MAI. `computeHubs` lại dựng lại điểm hẹn từ đầu
+        // mỗi ngày, không có số hạng liên tục nào — đo trên trận thật thấy nó
+        // nhảy tới 27 ô giữa hai ngày. Xe nhịn ăn giữ vừa đủ để về điểm hẹn hôm
+        // nay, hôm sau nó đã dời, thế là kẹt vĩnh viễn.
+        //
+        // Vết ở m-14355 (2026-09-08): xe 3 kết thúc ngày 3 còn 12 xăng (thoả dự
+        // trữ hôm đó) -> một xe tiếp liệu dời 11 ô -> ngày 4 vẫn thu 3 phần
+        // nhưng cạn còn 1 -> nằm chết tới hết trận. Xe 7 y hệt. Trận còn 83%.
+        // Lớp 75/75 tách sạch: 3 trận điểm hẹn đậu yên đạt 99-100% không xe nào
+        // chết; 2 trận nó dời giữa trận thì mỗi trận 1 xe chết, còn 96-97%.
+        //
+        // Số hạng liên tục THỰC RA ĐÃ CÓ — `score += fromRefuel.dist[c]` ngay
+        // dưới — nhưng trọng số 1,0 trong khi thưởng phủ U/2 là x500, nên nó bị
+        // nhấn chìm hoàn toàn.
+        //
+        // ĐÃ THỬ VÀ BÁC BỎ (2026-09-08). Bản thử: RÀNG BUỘC hai tầng — đếm số xe
+        // KHÔNG VỚI TỚI được ứng viên với lượng xăng chúng có lúc kết thúc ngày,
+        // chọn ứng viên cắt đứt ít xe nhất TRƯỚC, bằng nhau mới so điểm cũ.
+        //
+        // Đo ghép cặp, 13 bản đồ x 3 hạt giống (n=39): XẤU RÕ, vượt ngưỡng.
+        //   loại     -16,31  (t=-3,37)
+        //   phần     -21,85  (t=-3,34)
+        //   xăng cấp -13,64  (t=-2,95)
+        //   chết xăng +0,23  (t=+1,46)  <-- xe chết NHIỀU HƠN, không ít hơn
+        //
+        // VÌ SAO SAI TỪ GỐC — thấy được bằng đọc mã, không cần đo: `hubReserve`
+        // ĐẢM BẢO mọi xe kết thúc ngày còn đủ xăng về điểm hẹn HÔM NAY. Nên tập
+        // "ứng viên mà MỌI xe với tới được" gần như chỉ còn đúng ô cũ, và ràng
+        // buộc biến thành LỆNH CẤM DỜI ĐIỂM HẸN trá hình. Định làm "không tham
+        // số nào để chỉnh", nhưng xếp hai tầng chính là gán trọng số VÔ HẠN.
+        //
+        // Và số đo dạy một điều chưa ai biết: CẤM DỜI ĐIỂM HẸN THÌ MẤT LOẠI, tức
+        // phần lớn các lần dời là CÓ LỢI — bot dời hub để bám theo cụm quán, cái
+        // lợi đó lớn hơn cái hại thỉnh thoảng bỏ rơi một xe. Nên hướng "giữ hub
+        // đứng yên" hỏng; hai hướng còn lại là (a) tính dự trữ theo hub NGÀY MAI,
+        // (b) cho xe tiếp liệu ĐI GẶP xe trong ngày (thể lệ cho phép, xem
+        // THIET_KE_BOT_V2.md §1.2) — khi đó không cần dự trữ nữa.
+        //
+        // CẢNH BÁO VỀ CÔNG CỤ: selfplay KHÔNG tái hiện được ca hỏng này. Trận
+        // thật m-14355 chết 2 xe, chạy offline cùng bản đồ chết 0 xe — vì không
+        // có đối thủ nên không có tắc đường, mọi tuyến rẻ hơn thực tế. Cùng lớp
+        // với ca m-2160 ghi ở trên. Nên ở đây selfplay chỉ đo được CÁI GIÁ, không
+        // bao giờ đo được CÁI LỢI; đừng dùng nó để phán xét hướng (a)/(b).
+        //
+        // KHÁC `fuelPoor` ở trên: `fuelPoor` chỉ kéo điểm hẹn về phía xe ĐÃ kẹt
+        // (chữa bệnh); cái này áp cho MỌI xe theo xăng CUỐI NGÀY (phòng bệnh).
+
         for (int ri : refuelIdx) {
             plans[ri].clear();
             int startCell = hex::offsetToIndex(team.agents[ri].pos, g.width);
@@ -281,14 +353,33 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
             // O cua xe ket VAN nam trong `candidates` (day len ngay tren), nen
             // viec cuu xe ket KHONG mat — chi bo di hang tram o trong khong co
             // quan nao.
-            if (!fuelPoor.empty()) {
-                for (int i = 0; i < g.width * g.height; ++i) {
-                    if (fromRefuel.dist[i] <= stepsToday) {
-                        candidates.push_back(i);
-                    }
-                }
-            }
-            
+            // ĐÃ GỠ VÒNG NỔ ỨNG VIÊN (2026-09-07) — đoạn cũ là:
+            //     if (!fuelPoor.empty())
+            //         for (moi o i tren ban do)
+            //             if (fromRefuel.dist[i] <= stepsToday) candidates.push_back(i);
+            //
+            // Chú thích [NK-11] ngay trên MÔ TẢ bản sửa này, nhưng code thì
+            // chưa bao giờ được sửa — và [NK-11] kết luận vòng luẩn quẩn "không
+            // còn kích hoạt nữa nhờ [NK-07]" rồi đo ra trung tính. Kết luận đó
+            // SAI: 26 trận hồi đó chỉ tình cờ không trận nào chạm ngòi.
+            //
+            // TRẬN THẬT m-12312 (2026-09-07) chạm ngòi và thua từ hạng 1 xuống
+            // HẠNG BÉT, TC2 156/320 = 49% — thấp hơn mọi trận từng ghi:
+            //     ngày 3: xe 4 về 0 xăng -> fuelPoor khác rỗng
+            //          -> ứng viên nổ ra cả bản đồ, hub rời cụm quán (598->787)
+            //          -> xe tiếp liệu đi 14 nước/ngày, điểm hẹn gần như không mở
+            //          -> thêm xe kẹt -> hub càng bị kéo xa
+            //     ngày 7-9: 4/7 xe = 0 xăng, thu 0 phần
+            // Client phải vá kế hoạch 7 lần vì hết xăng giữa chừng, trong khi
+            // 28 trận khác chỉ vá 0-1 lần.
+            //
+            // Ô của xe kẹt VẪN nằm trong `candidates` (đẩy lên ngay trên), nên
+            // việc cứu xe kẹt KHÔNG mất — chỉ bỏ đi hàng trăm ô trống không có
+            // quán nào, thứ kéo điểm hẹn ra khỏi vùng quán. Đo được (13 trận
+            // m-95xx): hub NẰM TRÊN QUÁN thì nạp gần như miễn phí (0-1% số
+            // bước); ngoài quán thì thành chuyến đi riêng (7%).
+
+
             std::sort(candidates.begin(), candidates.end());
             candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
 
@@ -302,10 +393,39 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                     if (fromHub.dist[spotCell[s]] <= fuelCap / 2) alreadyU2Covered[s] = true;
             }
 
+            // TRONG TAM NHIEN LIEU CUA DOI: xang moi xe phai tieu de bo toi
+            // tung o ung vien. Tinh mot lan cho moi xe (khong phai moi ung vien).
+            std::vector<std::vector<int>> xangXeToi;
+            if (opts.hubNearFleet) {
+                xangXeToi.reserve(patrolIdx.size());
+                for (int pi : patrolIdx) {
+                    int o = hex::offsetToIndex(team.agents[pi].pos, g.width);
+                    if (useBestRoutes && best.routes.size() > static_cast<size_t>(pi) &&
+                        best.routes[pi].endCell >= 0)
+                        o = best.routes[pi].endCell;
+                    xangXeToi.push_back(minFuelDijkstra(match, o));
+                }
+            }
+
             int bestCell = startCell;
             double bestScore = std::numeric_limits<double>::max();
             for (int c : candidates) {
                 if (fromRefuel.dist[c] >= kInf) continue;
+                if (opts.hubNearFleet) {
+                    // Chi so hang duy nhat co nghia: tong XANG ca doi phai tieu
+                    // de toi diem hen. Khoang cach cua chinh xe tiep lieu chi la
+                    // phan quyet hoa (no di khong ton xang). Ung vien von da chi
+                    // gom cac o QUAN nen "do tren quan" duoc bao dam san.
+                    double sc = 0.001 * static_cast<double>(fromRefuel.dist[c]);
+                    for (const auto& f : xangXeToi)
+                        sc += f[c] >= kInf ? static_cast<double>(fuelCap) * 2.0
+                                           : static_cast<double>(f[c]);
+                    for (const auto& fp : fuelPoor)
+                        if (fp.minFuel[c] > fp.fuel)
+                            sc += (fp.minFuel[c] >= kInf ? g.width * 8 : fp.minFuel[c]) * 10.0;
+                    if (sc < bestScore) { bestScore = sc; bestCell = c; }
+                    continue;
+                }
                 StepField fromC = stepDijkstra(g, c, g.width * g.height * 4);
                 double score = static_cast<double>(fromRefuel.dist[c]);
                 for (size_t s = 0; s < spotCell.size(); ++s) {
@@ -328,6 +448,29 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                     score -= spotWeight[s] * 500.0;
                 }
 
+                // ĐÃ THỬ VÀ BÁC BỎ (2026-09-09) — ĐỊNH GIÁ LẠI KHOẢN DỰ TRỮ.
+                //
+                // Bản cũ `score += fromC.dist[endCell] * 3.0` sai hai lần: đo
+                // bằng BƯỚC trong khi dự trữ tính bằng XĂNG, và trọng số 3 trong
+                // khi thưởng phủ quán U/2 là x500. Bản thử sửa cả hai, với tỉ giá
+                // suy từ CP-SAT (cùng xăng, cùng bước, chỉ đổi mức dự trữ bắt
+                // buộc; cả hai lần đều trả về TỐI ƯU):
+                //     dự trữ 6 -> 32/32 loại | 9 -> 31/32 | 12 -> 30/32
+                // tức 1 xăng dự trữ mỗi xe = 1/3 loại, ra trọng số ~139.
+                //
+                // ĐO RA: CỔNG CƠ CHẾ KHÔNG MỞ. `DUTRU` gần như không đổi, thậm
+                // chí nhích LÊN: 60->62, 67->68, 55->60, 57->60. Điểm thì lung
+                // tung (m-14358: 309 -> 275).
+                //
+                // VÌ SAO: dời một điểm hẹn ĐỨNG YÊN về phía vài xe thì nó xa các
+                // xe khác ra — tổng dự trữ toàn đội gần như BẢO TOÀN. Đây là bài
+                // toán 1-median và nghiệm hiện tại đã gần tối ưu. Đúng thứ
+                // [NK-20] gọi là "thuế hình học", và là lý do `hubNearFleet`
+                // ([NK-19]) cũng thất bại.
+                //
+                // HỆ QUẢ QUAN TRỌNG: khoản dự trữ KHÔNG GIẢM ĐƯỢC bằng cách chọn
+                // chỗ đậu khác. Muốn giảm thì xe tiếp liệu phải THỰC SỰ DI CHUYỂN
+                // trong ngày để đón xe — không có đường tắt nào khác.
                 for (int pi : patrolIdx) {
                     int targetCell = hex::offsetToIndex(team.agents[pi].pos, g.width);
                     if (useBestRoutes && best.routes.size() > static_cast<size_t>(pi)) {
@@ -365,12 +508,25 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                 //      dung vung 80% ngan sach ngay tuc vung hong.
                 // Do la ly do 2 xe tiep lieu do ra vo dung ([NK-02]) du so hoc
                 // va doi thu that (6+2 dat 311/320 o m-4183) deu noi nguoc lai.
-                for (const auto& hub : new_hubs) {
-                    int dhub = fromC.dist[hub.cell];
-                    if (dhub < g.width * 2) {
-                        score += 10000.0 * (g.width * 2 - dhub);
-                    }
-                }
+                // ĐÃ GỠ (2026-09-07) — đoạn cũ là:
+                //     for (const auto& hub : new_hubs)
+                //         if (fromC.dist[hub.cell] < g.width * 2)
+                //             score += 10000.0 * (g.width * 2 - fromC.dist[hub.cell]);
+                //
+                // Cùng lớp lỗi với vòng nổ ứng viên ở trên: chú thích mô tả rất
+                // kỹ vấn đề kèm số đo, nhưng code chưa bao giờ được sửa. [NK-11]
+                // để lại vì "bot luôn chọn 1 xe tiếp liệu nên nó bằng 0" — đúng
+                // ở thời điểm đó, nhưng nó biến MỌI phép đo 6+2 thành phép đo
+                // một phương án đã bị làm hỏng sẵn.
+                //
+                // Đo trận thật 6+2 (m-12344/12345/12346, 2026-09-07): hai điểm
+                // hẹn cách nhau 48 / 54 / 42 bước — đều DƯỚI ngưỡng 64, tức luật
+                // phạt đang tác động ở cả ba trận.
+                //
+                // `alreadyU2Covered` ở trên đã là cơ chế chống trùng đúng đắn
+                // (bước tham lam của k-median / max-coverage: hub sau chỉ được
+                // thưởng cho quán MỚI phủ thêm). Chồng thêm hình phạt hình học
+                // lên nó là vừa thừa vừa áp đảo.
                 if (score < bestScore) {
                     bestScore = score;
                     bestCell = c;
@@ -418,6 +574,23 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
         return new_hubs;
     };
 
+    // Đ4: bảng giá trị ngày mai — dựng MỘT LẦN mỗi ngày (ngoài mọi vòng nóng).
+    BangGiaTriMai bangMai;
+    if (opts.tomorrowValue && !lastDay) bangMai = dungBangGiaTriMai(match);
+    // [NK-26] Biên an toàn cho điều kiện kết thúc ngày — xem chú thích dài tại
+    // `finalizeNode` (route_build.hpp). Đọc từ môi trường CHỈ để quét tham số;
+    // bản chốt dùng `opts.bienAnToanXang`.
+    const int bienAnToanXang = [&] {
+        if (const char* e = std::getenv("HEX_BIEN")) {
+            int v = std::atoi(e);
+            if (v >= 0) return v;
+        }
+        return std::max(0, opts.bienAnToanXang);
+    }();
+
+    const BangGiaTriMai* giaTriMaiPtr =
+        (opts.tomorrowValue && !lastDay && !bangMai.soLoai.empty()) ? &bangMai : nullptr;
+
     std::vector<HubWindow> hubs = computeHubs(false);
     // RouteTable thay ParetoRouter: bảng tra Pareto ngược, dựng một lần cho mỗi
     // (đích, mask). Đo trên setup thật: 0,05 ms/truy vấn so với 2,0-27,9 ms của
@@ -435,9 +608,24 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
     // tru chi duoc tinh theo cac hub con hoat dong toi het ngay — hub tam thoi
     // (xe tiep lieu ghe qua roi di) KHONG duoc coi la cho ve. Bo qua diem nay
     // thi du tru se lac quan va xe ket lai — dung lop loi [NK-07] vua sua. [NK-09]
+    // Đ2: nới tập "chỗ về được" từ ĐÚNG ô xe tiếp liệu đậu ra thành mọi ô nó
+    // với tới trong `reserveSlackSteps` bước. Xe tiếp liệu đi không tốn xăng nên
+    // đây là điều kiện khả thi ĐÚNG hơn; xem cắt nghĩa ở options.hpp.
+    auto moRongTamVoi = [&](const std::vector<HubWindow>& goc) {
+        if (opts.reserveSlackSteps <= 0) return goc;
+        std::vector<HubWindow> rong;
+        for (const auto& h : goc) {
+            if (h.cell < 0) continue;
+            StepField f = stepDijkstra(g, h.cell, opts.reserveSlackSteps);
+            for (int c = 0; c < g.width * g.height; ++c)
+                if (f.dist[c] <= opts.reserveSlackSteps) rong.push_back({c, h.from});
+        }
+        return rong.empty() ? goc : rong;
+    };
+
     auto refreshHubReserve = [&]() {
         if (refuelIdx.empty()) { hubReserve.clear(); return; }
-        hubReserve = minFuelToNearestHub(match, hubs);
+        hubReserve = minFuelToNearestHub(match, moRongTamVoi(hubs));
     };
     refreshHubReserve();
     auto reservePtr = [&]() { return hubReserve.empty() ? nullptr : &hubReserve; };
@@ -452,7 +640,9 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
         for (int pi : patrolIdx) {
             const RouteResult& r = routes[pi];
             pieces += r.pieces;
-            fuelSum += r.endFuel;
+            // Đ4: cùng phép đổi như routeScore — thước đo TOÀN ĐỘI phải dùng
+            // cùng một đại lượng, nếu không thì pass/LNS/B&B chấm khác nhau.
+            fuelSum += giaTriMaiPtr ? giaTriMaiPtr->giaTri(r.endCell, r.endFuel) : r.endFuel;
             readyCount += r.ready ? 1 : 0;
             for (int b : r.brands) seenBrands.insert(b);
         }
@@ -540,7 +730,9 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                             lastDay,
                             agentProtectFuture(team.agents[pi].fuel),
                             perAgentDeadline,
-                            reservePtr()};
+                            reservePtr(),
+                            giaTriMaiPtr,
+                            bienAnToanXang};
             // (Nhánh "ép một loại duy nhất" đã gỡ cùng pha 2b — xem ghi chú ở đó.)
             int agentLimit = leader ? limitPieces : -1;
             RouteResult route = beamSearchPatrol(ctx, team.agents[pi], ledger, opts, agentLimit);
@@ -711,6 +903,101 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
             std::chrono::steady_clock::now() - tPassStart)
             .count());
 
+    // ---- 2a''. BỂ TUYẾN ĐA DẠNG THEO VÙNG — beam chạy lại với LÃNH THỔ [NK-28] ----
+    //
+    // TRIỆU CHỨNG ĐO ĐƯỢC (19 trận thật, 2026-09-09): mỗi trận có 30-37 lượt ghé
+    // TRÙNG quán mà xe khác đã phủ, trong khi đúng chừng ấy quán KHÔNG AI TỚI.
+    // Ở lớp 32 quán/32 loại thì mỗi quán là một loại, nên mỗi lượt trùng là một
+    // điểm tiêu chí #2 mất trắng. m-14965: 334 lượt ghé -> 297 loại (37 trùng),
+    // thiếu đúng 23 điểm so với 320.
+    //
+    // VÀ NÓ KHẢ THI: CP-SAT chứng minh TỐI ƯU rằng ngày 3 của m-14969 phủ được
+    // 32/32 loại chỉ với 33 lượt ghé — đúng bằng số lượt bot vẫn làm. Bot có đủ
+    // lượt, chỉ ném sai chỗ.
+    //
+    // VÌ SAO B&B (2b') KHÔNG CỨU ĐƯỢC: nó chọn lại một tuyến cho mỗi xe từ bể
+    // ứng viên để tối ưu điểm TOÀN ĐỘI — nhưng nếu cả 6 bể đều chỉ chứa tuyến
+    // phủ cùng một cụm quán thì không tồn tại phân hoạch nào phủ đủ 32. B&B tìm
+    // tối ưu trên một bể nghèo nàn.
+    //
+    // CHÚ THÍCH TẠI 2b' ĐÃ CHỈ ĐÚNG CÁCH SỬA (2026-08-28) rồi tự bác bỏ:
+    //   "ĐA DẠNG KHÔNG ĐỦ — bể cần thêm ứng viên vừa khác nhau vừa TỐT. Muốn vậy
+    //    phải cho beam chạy lại với ràng buộc vùng, không phải dựng tham lam.
+    //    Đắt hơn nhiều, và chưa có bằng chứng là đáng."
+    // Lần đó ép tuyến BẮT ĐẦU TỪ một quán rồi dựng THAM LAM -> chất lượng thua
+    // beam nên B&B không thèm dùng, mà vẫn ngốn giờ.
+    //
+    // LÝ DO CÁI GIÁ ĐÓ KHÔNG CÒN: đo 2026-09-09, cho bot gấp 12 lần thời gian
+    // (1505 -> 18266 vòng LNS/ngày) thì điểm KHÔNG ĐỔI (302 -> 297 loại). Máy
+    // tìm kiếm đã hội tụ, thời gian đang thừa. Nên chạy beam thêm vài lượt là
+    // miễn phí theo đúng nghĩa đen.
+    //
+    // CÁCH LÀM: không ép điểm xuất phát, không dựng tham lam. Chỉ CHE SỔ KHO —
+    // giữ lại các quán quanh một "hạt giống" rồi để CHÍNH BEAM dựng tuyến tốt
+    // nhất trong vùng đó. Ứng viên vừa khác nhau (khác vùng) vừa tốt (vẫn là
+    // beam), đúng thứ chú thích trên đòi.
+    //
+    // CHỐT NGÂN SÁCH: pha này chạy tới 4x(số xe) lượt beam, mà một lượt beam có
+    // thể phải DỰNG BẢNG tra (~2 ms/đích). Bản đầu không có chốt và làm hỏng test
+    // ngân sách tí hon 5 ms (71 -> 4 phần). Nó chỉ đáng chạy khi còn giờ thật.
+    const long long conLaiVaMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     deadlineRepair - std::chrono::steady_clock::now())
+                                     .count();
+    if (!patrolIdx.empty() && spotCell.size() >= 8 && conLaiVaMs >= 200) {
+        // HẠT GIỐNG rải đều bằng lấy mẫu điểm-xa-nhất (farthest-point sampling).
+        const int soHat = std::min<int>(static_cast<int>(patrolIdx.size()), 4);
+        std::vector<int> hat;
+        hat.push_back(0);
+        while (static_cast<int>(hat.size()) < soHat) {
+            int xa = -1, xaNhat = -1;
+            for (size_t s = 0; s < spotCell.size(); ++s) {
+                int gan = INT_MAX;
+                for (int h : hat)
+                    gan = std::min(gan, hex::hexDistance(match.destinations[s].pos,
+                                                         match.destinations[h].pos));
+                if (gan > xaNhat) { xaNhat = gan; xa = static_cast<int>(s); }
+            }
+            if (xa < 0) break;
+            hat.push_back(xa);
+        }
+        // Mỗi vùng giữ ~1,5 lần phần chia đều, để các vùng CHỒNG LẤN — không cắt
+        // cứng lãnh thổ (cắt cứng chính là [NK-17], đã đo ra trung tính).
+        const size_t coVung = std::max<size_t>(
+            4, (spotCell.size() * 3) / (2 * std::max<size_t>(1, patrolIdx.size())));
+        for (int h : hat) {
+            if (std::chrono::steady_clock::now() >= deadlineRepair) break;
+            std::vector<std::pair<int, int>> theoGan;
+            for (size_t s = 0; s < spotCell.size(); ++s)
+                theoGan.emplace_back(
+                    hex::hexDistance(match.destinations[s].pos, match.destinations[h].pos),
+                    static_cast<int>(s));
+            std::sort(theoGan.begin(), theoGan.end());
+            std::vector<int> cheKho(spotCell.size(), 0);
+            for (size_t i = 0; i < theoGan.size() && i < coVung; ++i)
+                cheKho[theoGan[i].second] = team.stock[theoGan[i].second];
+            for (int pi : patrolIdx) {
+                if (std::chrono::steady_clock::now() >= deadlineRepair) break;
+                BeamContext ctx{match,
+                                router,
+                                spotCell,
+                                spotAt,
+                                team.distinctTypesEver,
+                                team.distinctTypesToday,
+                                stepsToday,
+                                agentFuelFloor(team.agents[pi].fuel),
+                                lastDay,
+                                agentProtectFuture(team.agents[pi].fuel),
+                                deadlineRepair,
+                                reservePtr(),
+                                giaTriMaiPtr,
+                                bienAnToanXang};
+                RouteResult r = beamSearchPatrol(ctx, team.agents[pi], cheKho, opts);
+                if (r.pieces > 0 && routeValidForAgent(pi, r.actions))
+                    routePool[pi].push_back(std::move(r));
+            }
+        }
+    }
+
     // ---- 2a'. Lượt "gặt dày" (harvest tour) — bổ sung THUẦN vào route pool ----
     // Beam giỏi phủ loại nhưng có thể dừng sớm khi đã đủ loại, bỏ trống ngân
     // sách bước còn lại (bug thật: m-0314/m-0321, agent dùng 39/200 bước rồi
@@ -746,7 +1033,9 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                             lastDay,
                             agentProtectFuture(team.agents[pi].fuel),
                             perAgentDeadline,
-                            reservePtr()};
+                            reservePtr(),
+                            giaTriMaiPtr,
+                            bienAnToanXang};
             RouteResult route = harvestTour(ctx, team.agents[pi], ledger, opts);
             if (!routeValidForAgent(pi, route.actions)) continue;
             for (int s : route.collected) --ledger[s];
@@ -849,17 +1138,27 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                                     lastDay,
                                     agentProtectFuture(team.agents[pi].fuel),
                                     deadlineRepair,
-                                    reservePtr()};
+                                    reservePtr(),
+                            giaTriMaiPtr,
+                            bienAnToanXang};
                     const std::vector<int>& base = best.routes[pi].collected;
-                    for (size_t k = 0; k <= base.size(); ++k) {
-                        if (std::chrono::steady_clock::now() >= deadlineRepair) break;
-                        std::vector<int> order;
-                        order.reserve(base.size() + 1);
-                        order.insert(order.end(), base.begin(), base.begin() + k);
-                        order.push_back(spot);
-                        order.insert(order.end(), base.begin() + k, base.end());
+                    // [NK-27] DỰNG TỪ *TẬP* QUÁN, không phải từ dãy có chèn.
+                    //
+                    // Bản cũ thử k+1 vị trí chèn, mỗi vị trí dựng lại cả tuyến
+                    // theo ĐÚNG dãy đó — mà `buildRouteFromSpotOrder` bám cứng
+                    // thứ tự và âm thầm bỏ quán không tới nổi, nên chèn vào giữa
+                    // đẩy đuôi tuyến rụng theo. Xem chẩn đoán ngay dưới: chèn 1
+                    // quán làm rơi 2 quán khác nên phép chèn bị từ chối đúng.
+                    //
+                    // Với tiêu chí #2 thì thứ tự KHÔNG quan trọng — chỉ tập quán
+                    // ghé được mới quan trọng. `buildRouteFromSpotSet` tự chọn
+                    // quán gần nhất còn lại ở mỗi bước, nên không còn đuôi để
+                    // rụng, VÀ chỉ dựng tuyến MỘT lần thay vì k+1 lần.
+                    {
+                        std::vector<int> want = base;
+                        want.push_back(spot);
                         RouteResult cand =
-                            buildRouteFromSpotOrder(ctx, team.agents[pi], order, ledger);
+                            buildRouteFromSpotSet(ctx, team.agents[pi], want, ledger);
                         if (!routeValidForAgent(pi, cand.actions)) continue;
                         // ---- GỐC RỄ CỦA VIỆC KHÔNG PHỦ ĐỦ 32 LOẠI ----
                         //
@@ -1272,7 +1571,9 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                                 lastDay,
                                 agentProtectFuture(team.agents[pi].fuel),
                                 agentDeadline,
-                            reservePtr()};
+                            reservePtr(),
+                            giaTriMaiPtr,
+                            bienAnToanXang};
                 // Beam là toán tử ĐẮT NHẤT (đo thật: 93% thời gian mỗi vòng
                 // lặp, ba toán tử còn lại cộng lại chỉ ~5%), nên bỏ bớt beam làm
                 // vòng lặp rẻ đi cả chục lần và tổng số vòng tăng vọt.
@@ -1397,6 +1698,25 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
     // Dùng lại đúng hai hàm đã có và đã kiểm chứng, không thêm thuật toán mới.
     // Chỉ NHẬN khi thu được nhiều phần hơn VÀ qua validatePlan, nên không bao
     // giờ làm xấu đi.
+    // LOI MU LOAI, sua 2026-09-07: hai pha cuoi duong ong (2e vet cuoi ngay va
+    // 2f luoi an toan) dung `team.distinctTypesToday` lam tap "loai da phu hom
+    // nay". Nhung tap do la trang thai LUC BAT DAU LAP KE HOACH — gan nhu luon
+    // RONG, vi ke hoach ca ngay duoc lap trong mot lan. Nen `stepToNext(true)`
+    // (nhanh "chi lay loai moi" cua rolloutNode) tuong MOI loai deu con thieu va
+    // chi di toi quan GAN NHAT, thay vi di toi loai THAT SU con thieu.
+    //
+    // Do duoc bang `HEX_DBG_BOSOT` (cot LOAI_VOI_TOI) tren m-11585: nhieu ngay
+    // con 5-6 loai chua phu ma xe VAN voi toi duoc bang buoc va xang con thua —
+    // dung phan ma hai pha nay le ra phai nhat.
+    std::set<int> everSauKH = team.distinctTypesEver;
+    std::set<int> todaySauKH = team.distinctTypesToday;
+    if (!patrolIdx.empty())
+        for (int pi : patrolIdx)
+            for (int b : best.routes[pi].brands) {
+                everSauKH.insert(b);
+                todaySauKH.insert(b);
+            }
+
     if (!patrolIdx.empty()) {
         std::vector<int> ledgerAll = team.stock;
         for (int pi : patrolIdx)
@@ -1435,14 +1755,16 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                             router,
                             spotCell,
                             spotAt,
-                            team.distinctTypesEver,
-                            team.distinctTypesToday,
+                            everSauKH,
+                            todaySauKH,
                             stepsToday,
                             agentFuelFloor(team.agents[pi].fuel),
                             lastDay,
                             agentProtectFuture(team.agents[pi].fuel),
                             perAgentDeadline,
-                            reservePtr()};
+                            reservePtr(),
+                            giaTriMaiPtr,
+                            bienAnToanXang};
             BeamNode tail =
                 replayPrefix(ctx, team.agents[pi], cur, cur.collected.size(), ledger);
             RouteResult extended = rolloutNode(ctx, ledger, tail);
@@ -1499,14 +1821,16 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                             router,
                             spotCell,
                             spotAt,
-                            team.distinctTypesEver,
-                            team.distinctTypesToday,
+                            everSauKH,
+                            todaySauKH,
                             stepsToday,
                             agentFuelFloor(team.agents[pi].fuel),
                             lastDay,
                             true,
                             deadline,
-                            reservePtr()};
+                            reservePtr(),
+                            giaTriMaiPtr,
+                            bienAnToanXang};
             // Thử các độ dài giảm dần: giữ được càng nhiều phần càng tốt.
             for (size_t giu = cur.collected.size(); giu-- > 0;) {
                 if (std::chrono::steady_clock::now() >= deadline) break;
@@ -1551,19 +1875,66 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
     //  2. Điều kiện 2e' ở trên là thứ MỚI TẠO RA trạng thái tê liệt này; phép đo
     //     2026-08-15 làm trong một thế giới mà xe chết hẳn (3,5% lượt đứng im),
     //     còn bây giờ là 24%.
+    //
+    // BẢNG ĐỘ PHÂN GIẢI CAO CHỈ CHO PHA NÀY [NK-23]. `router` dùng maxLabels=8.
+    // Dijkstra ngược duyệt theo SỐ BƯỚC TĂNG DẦN, nên 8 nhãn ĐẾN TRƯỚC (ít bước
+    // nhất) chiếm chỗ vĩnh viễn và luật đuổi ở offer() vứt mọi nhãn đến sau có
+    // nhiều bước hơn — mà "đi vòng hơn để tốn ít xăng hơn" CHÍNH LÀ nhãn nhiều
+    // bước/ít xăng. Nên bảng K=8 BÁO THỪA xăng tối thiểu ở 10-24% cặp (ô, đích),
+    // trung bình thừa 4-5 xăng, cá biệt 20 (đo bằng tools/do_nhan.exe).
+    //
+    // Đúng lớp lỗi đó làm hỏng m-13950: xe 7 đứng chôn ở ô 736 với 17 xăng suốt
+    // 6 ngày. Pha này CÓ chạy, CÓ nhận ra xe tê liệt, nhưng router K=8 trả 0
+    // phương án tới cả hai hub (xăng tối thiểu bảng báo là 19 > 17), trong khi
+    // đường thật chỉ tốn 17 xăng/34 bước. Trận tụt còn 261/320 loại.
+    //
+    // VÌ SAO KHÔNG NÂNG K TOÀN CỤC: đã đo, K=24 cho cả bot ra -4,70 loại
+    // (t=-2,19; 27 cặp, lớp 64/64). Hai bản đồ mất nhiều nhất lại đúng là hai
+    // bản đồ bị cắt cụt nhiều nhất — vì lớp chọn tuyến ở route_build.hpp lấy
+    // PHƯƠNG ÁN AN TOÀN ĐẦU TIÊN, nên K lớn chỉ tổ đưa cho nó những tuyến "an
+    // toàn nhưng dài gấp rưỡi" và xe đốt sạch ngân sách bước để giữ xăng.
+    // Ở ĐÂY thì không có chuyện đó: xe đang thu 0 phần, đi nạp là việc duy nhất
+    // đáng làm, nên tuyến rẻ xăng nhất đúng là tuyến cần. Bảng riêng cũng chỉ
+    // dựng khi THẬT SỰ có xe tê liệt (~2 ms/đích, vài đích) nên gần như miễn phí.
+    //
+    // BẢNG NÀY DÙNG CHUNG VỚI 2e''' Ở DƯỚI [NK-24]. Cả hai pha đều là "đưa xe về
+    // trạm nạp xăng", tức đều cần đúng cái đầu TIẾT KIỆM XĂNG của biên Pareto mà
+    // bảng K=8 cắt mất. Dựng lười, chỉ khi thật sự có xe cần.
+    std::unique_ptr<RouteTable> routerCuu;
+    auto bangCuu = [&]() -> RouteTable& {
+        if (!routerCuu) routerCuu.reset(new RouteTable(match, hubs, stepsToday, kNhanCuuTeLiet));
+        return *routerCuu;
+    };
     if (!patrolIdx.empty() && !lastDay) {
         for (int pi : patrolIdx) {
             RouteResult& cur = best.routes[pi];
-            if (cur.pieces > 0) continue;                       // đang làm việc -> để yên
+            if (cur.pieces > 0) continue;                     // đang làm việc -> để yên
             if (team.agents[pi].fuel >= fuelCap) continue;      // đã đầy -> nạp vô nghĩa
             if (std::chrono::steady_clock::now() >= deadline) break;
             const int startCell = hex::offsetToIndex(team.agents[pi].pos, g.width);
-            const uint32_t mask = router.activeMask(0);
+            // CHỈ cứu xe THẬT SỰ TÊ LIỆT [NK-23]. Hai chốt trên quá rộng: xe còn
+            // 60/64 xăng mà hôm nay tình cờ thu 0 phần (quán quanh đó đã hết)
+            // cũng bị lùa đi nạp, tốn trọn một ngày cho việc vô nghĩa. Đó không
+            // phải tê liệt — đó là hết việc.
+            //
+            // Tê liệt thật là ca m-13950: xăng xe XẤP XỈ ĐÚNG khoản dự trữ về
+            // hub (17 và 17), nên `ready` thoả với dư địa BẰNG KHÔNG và mọi
+            // tuyến di chuyển đều làm ready=0 — mà `ready` là khoá đầu của
+            // routeScore dưới kProtectReadyHard, nên đứng yên thắng tất cả.
+            // Dư địa bằng một nước đi địa hình xấu (3 xăng) là đủ để bắt trọn
+            // lớp này mà không đụng vào xe chỉ đang hết việc.
+            if (!hubReserve.empty() && startCell >= 0 &&
+                startCell < static_cast<int>(hubReserve.size())) {
+                const int duTru = hubReserve[startCell];
+                if (duTru < kInf && team.agents[pi].fuel > duTru + 3) continue;
+            }
+            const uint32_t mask = bangCuu().activeMask(0);
             RouteResult tot = cur;
             for (const auto& hub : hubs) {
                 if (hub.cell < 0 || hub.cell == startCell) continue;
-                for (const auto& opt :
-                     router.routes(startCell, team.agents[pi].fuel, mask, hub.cell, stepsToday)) {
+                const auto phuongAn =
+                    bangCuu().routes(startCell, team.agents[pi].fuel, mask, hub.cell, stepsToday);
+                for (const auto& opt : phuongAn) {
                     if (opt.steps > stepsToday) continue;
                     RouteResult ung;
                     ung.actions.reserve(opt.cells.size());
@@ -1578,7 +1949,10 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                 }
                 if (tot.ready && tot.endFuel == fuelCap) break;
             }
-            if (tot.endFuel > cur.endFuel) cur = std::move(tot);
+            if (tot.endFuel > cur.endFuel) {
+                cur = std::move(tot);
+                ++soLanCuuTeLiet();
+            }
         }
     }
 
@@ -1608,6 +1982,28 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
             if (cur.endCell < 0) continue;
             if (std::chrono::steady_clock::now() >= deadline) break;
             const int conBuoc = stepsToday - cur.usedSteps;
+            // ĐÃ THỬ VÀ BÁC BỎ (2026-09-08): dùng bảng độ phân giải cao
+            // (`kNhanCuuTeLiet`) ở ĐÂY thay cho `router` K=8.
+            //
+            // Lý lẽ nghe rất vững: pha này là cơ chế nạp xăng cho xe ĐANG LÀM
+            // VIỆC — chính lớp xe chết ở m-14355 (xe 3 và xe 7 vẫn thu 3
+            // phần/ngày ngay trước khi cạn còn 0-1 xăng, nên pha 2e'' ở trên
+            // không bao giờ chạm tới chúng). Mà bảng K=8 báo THỪA xăng tối thiểu
+            // ở 10-24% cặp (ô, đích), đúng lúc cạn xăng thì sai số đó quyết định
+            // "về được" hay "nằm chết" ([NK-23]).
+            //
+            // ĐO RA NGƯỢC LẠI — m-14355 hạt 11: CHETXANG 0 -> 4, phần 345 -> 319,
+            // loại 294 -> 284.
+            //
+            // VÌ SAO: chốt duy nhất ở dưới là `opt.endFuel >= 2`. Bảng K=8 cắt
+            // cụt đang VÔ TÌNH loại bỏ những chuyến "vừa đủ tới nơi"; bảng chính
+            // xác tìm ra chúng, và chuyến nào cũng là canh bạc — tới nơi mà xe
+            // tiếp liệu đã đi thì nằm chết ngay tại ô trạm. Đúng cơ chế mà chú
+            // thích ngay dưới đã ghi (CHETXANG bật 1 -> 12).
+            //
+            // Cùng bài học với K=24 toàn cục (-4,70 loại, [NK-23]): nơi gọi bảng
+            // KHÔNG BIẾT CÂN NHẮC RỦI RO, nên trần nhãn thấp đang đóng vai bộ lọc
+            // rủi ro. Muốn nâng độ chính xác thì phải sửa khâu chấm rủi ro TRƯỚC.
             const uint32_t mask = router.activeMask(cur.usedSteps);
             for (const auto& hub : hubs) {
                 if (hub.cell < 0 || hub.cell == cur.endCell) continue;
@@ -1687,6 +2083,15 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
         for (int pi : patrolIdx) {
             if (!best.routes[pi].actions.empty()) continue;  // đã có việc rồi
             if (std::chrono::steady_clock::now() >= netDeadline) break;
+            // CỐ Ý dùng tập loại CŨ ở đây, khác hẳn pha vét 2e ([NK-18]).
+            //
+            // Lưới này chỉ chạy cho xe KHÔNG CÓ TUYẾN NÀO và chỉ được ~2% ngân
+            // sách ngày. Việc của nó là "cho xe đang đứng im một việc gì đó
+            // bằng mọi giá", không phải tối ưu. Đưa tập loại đúng vào đây làm
+            // `stepToNext(onlyNewBrand)` bỏ qua quán GẦN để đuổi theo một loại
+            // còn thiếu ở XA — mà với ngân sách vài mili-giây thì nó không tới
+            // nơi. Bắt được bằng test_planner ("lưới an toàn phải giúp cả ngân
+            // sách tí hon (5ms) chạm trần 71 phần": tụt còn 70).
             BeamContext ctx{match,
                             router,
                             spotCell,
@@ -1698,7 +2103,9 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                             lastDay,
                             agentProtectFuture(team.agents[pi].fuel),
                             netDeadline,
-                            reservePtr()};
+                            reservePtr(),
+                            giaTriMaiPtr,
+                            bienAnToanXang};
             RouteResult saved = harvestTour(ctx, team.agents[pi], ledgerNet, opts);
             if (saved.pieces > 0 &&
                 saved.endFuel >= requiredFuelReserve(ctx, saved.endCell) &&
@@ -1707,6 +2114,93 @@ inline DayPlan planTeamDay(const hexsim::Match& match, int teamIdx,
                 best.routes[pi] = std::move(saved);
             }
         }
+    }
+
+    // ---- CHẨN ĐOÁN (HEX_DBG_BOSOT): PHẦN MIỄN PHÍ BỊ BỎ LẠI ----
+    //
+    // Với mỗi xe đã chốt kế hoạch mà còn thừa bước, hỏi đúng ba câu mà mọi pha ở
+    // trên lẽ ra đã phải trả lời: còn quán nào CHƯA ghé mà đội vẫn còn kho không,
+    // ghé được trong số bước/xăng còn lại không, và ghé xong có phá `ready` không.
+    //
+    //   SOT_READY  ghé được mà VẪN giữ ready -> LỖI TÌM KIẾM thuần tuý
+    //   SOT_TU_DO  ghé được nhưng mất ready  -> giá của ràng buộc kết thúc ngày
+    //   SOT_KHONG  không tới nổi             -> giới hạn vật lý
+    //
+    // Đây là bộ đếm đã chỉ ra [NK-16]: m-11585 có SOT_READY=17/30 và
+    // SOT_TU_DO=0, tức phần bỏ lại KHÔNG do `ready` chặn. Giữ lại vì mọi bản sửa
+    // nhắm vào tiêu chí #3 đều phải làm SOT_READY giảm. Không bật thì không tốn gì.
+    if (std::getenv("HEX_DBG_BOSOT") && !patrolIdx.empty()) {
+        std::vector<int> conKho = team.stock;
+        for (int pi : patrolIdx)
+            for (int s : best.routes[pi].collected) --conKho[s];
+        int sotReady = 0, sotTuDo = 0, sotKhong = 0, xeRanh = 0;
+        long long buocThua = 0;
+        for (int pi : patrolIdx) {
+            const RouteResult& r = best.routes[pi];
+            const int thua = stepsToday - r.usedSteps;
+            buocThua += thua;
+            if (thua < 6) continue;
+            ++xeRanh;
+            const int tuO = r.endCell >= 0 ? r.endCell
+                                           : hex::offsetToIndex(team.agents[pi].pos, g.width);
+            std::set<int> daGhe(r.collected.begin(), r.collected.end());
+            bool coReady = false, coTuDo = false;
+            for (size_t s = 0; s < spotCell.size() && !coReady; ++s) {
+                if (conKho[s] <= 0 || daGhe.count(static_cast<int>(s))) continue;
+                for (const auto& opt :
+                     router.routes(tuO, r.endFuel, router.activeMask(r.usedSteps), spotCell[s],
+                                   thua)) {
+                    if (opt.steps > thua) continue;
+                    coTuDo = true;
+                    const int duTru = hubReserve.empty() ? 0 : hubReserve[spotCell[s]];
+                    if (opt.endFuel >= duTru) { coReady = true; break; }
+                }
+            }
+            if (coReady) ++sotReady;
+            else if (coTuDo) ++sotTuDo;
+            else ++sotKhong;
+        }
+        // ... va cau hoi QUYET DINH cho tieu chi #2: nhung LOAI con thieu hom nay
+        // co xe nao voi toi bang so buoc/xang CON THUA khong?
+        //   LOAI_VOI_TOI > 0 -> con cho de tim kiem an diem (vet them la duoc)
+        //   LOAI_VOI_TOI = 0 -> muon them loai phai doi CA CAU TRUC lo trinh,
+        //                       khong phai vet them; moi ban sua kieu "tim ky
+        //                       hon" deu se do ra trung tinh.
+        std::set<int> daPhu = team.distinctTypesToday;
+        for (int pi : patrolIdx)
+            for (int b : best.routes[pi].brands) daPhu.insert(b);
+        int loaiThieuCon = 0, loaiVoiToi = 0;
+        for (int b : moiLoai) {
+            if (daPhu.count(b)) continue;
+            ++loaiThieuCon;
+            bool toiDuoc = false;
+            for (int pi : patrolIdx) {
+                if (toiDuoc) break;
+                const RouteResult& r = best.routes[pi];
+                const int thua = stepsToday - r.usedSteps;
+                if (thua <= 0) continue;
+                const int tuO = r.endCell >= 0
+                                    ? r.endCell
+                                    : hex::offsetToIndex(team.agents[pi].pos, g.width);
+                for (size_t s2 = 0; s2 < spotCell.size() && !toiDuoc; ++s2) {
+                    if (match.destinations[s2].franchiseId != b || conKho[s2] <= 0) continue;
+                    for (const auto& opt :
+                         router.routes(tuO, r.endFuel, router.activeMask(r.usedSteps),
+                                       spotCell[s2], thua)) {
+                        if (opt.steps > thua) continue;
+                        const int duTru = hubReserve.empty() ? 0 : hubReserve[spotCell[s2]];
+                        if (opt.endFuel >= duTru) { toiDuoc = true; break; }
+                    }
+                }
+            }
+            if (toiDuoc) ++loaiVoiToi;
+        }
+        std::fprintf(stderr,
+                     "[SOT] ngay=%d xeRanh=%d SOT_READY=%d SOT_TU_DO=%d SOT_KHONG=%d "
+                     "buocThua=%lld/%d LOAI_THIEU=%d LOAI_VOI_TOI=%d\n",
+                     match.currentDay, xeRanh, sotReady, sotTuDo, sotKhong, buocThua,
+                     stepsToday * static_cast<int>(patrolIdx.size()), loaiThieuCon,
+                     loaiVoiToi);
     }
 
     // Ghi nghiệm ra để lần gọi sau trong CÙNG ngày nối tiếp được.

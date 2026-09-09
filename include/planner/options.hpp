@@ -138,6 +138,76 @@ struct PlannerOptions {
     int protectDen = 5;
 
 
+    // CHO DAT DIEM HEN: dat theo TRONG TAM NHIEN LIEU CUA DOI thay vi 1-median
+    // co trong so kho.
+    //
+    // Cong thuc cu bi so hang `sum(kho_quan * khoang_cach)` ap dao: 32 quan x
+    // trong so ~5 x ~15 buoc ~ 2400, trong khi so hang keo ve phia xe tuan tra
+    // chi 7 x 15 x 3 = 315 (13%). Ma kho HOI DAY MOI NGAY nen so hang do gan
+    // nhu KHONG DOI ca tran -> diem hen dung yen. Do tren m-11584: xe tiep lieu
+    // chon o 623 tu ngay 1 va KHONG NHUC NHICH 9 ngay lien, dung 8/640 buoc.
+    //
+    // Viec cua diem hen la ROT XANG, khong phai dung gan kho. Ban nay cham theo
+    // dung viec do: tong XANG ma ca doi phai tieu de bo toi no.
+    bool hubNearFleet = false;
+
+    // Đ4 — GIÁ TRỊ NGÀY MAI thay cho `fuel` trong thước đo.
+    //
+    // Thước đo chấm một ngày bằng "hôm nay được gì", còn cả tương lai gói trong
+    // đúng một bit `ready` cộng một khoá `fuel`. `fuel` là proxy cho "mai làm
+    // được bao nhiêu" nhưng nó MÙ VỚI VỊ TRÍ: hai xe cùng còn 30 xăng, một đứng
+    // giữa vùng dày quán, một ở góc bản đồ — thước đo hiện tại coi như nhau.
+    //
+    // Bật cờ này thì khoá đó thành `số LOẠI xe với tới được từ chỗ nó đứng với
+    // lượng xăng nó còn` (xem `dungBangGiaTriMai` ở fields.hpp) — cùng đơn vị
+    // với tiêu chí #2, và là thứ mà `fuel` vốn chỉ xấp xỉ.
+    bool tomorrowValue = false;
+
+    // Đ2 — KHOẢN DỰ TRỮ TÍNH TỚI TẦM VỚI CỦA XE TIẾP LIỆU, không tới ĐÚNG Ô nó đậu.
+    //
+    // Đo trên 18 trận thật (phantich/a6): khoản dự trữ — xăng mỗi xe phải giữ để
+    // bò về được chỗ xe tiếp liệu — là 73-107 ở MỌI cấu hình, tức nó là thuộc
+    // tính của HÌNH HỌC BẢN ĐỒ chứ không phải của bình xăng. Nhưng tính theo tỉ
+    // lệ trên lượng xăng đội đang có:
+    //     bình  64 -> 43-46% bị cầm -> TC2 78-83%
+    //     bình 128 -> 16%           -> TC2 97%
+    //     bình 192 -> 10%           -> TC2 100%
+    // Đơn điệu hoàn hảo trên cả 18 trận. Đây là biến số duy nhất giải thích được
+    // toàn bộ bảng, nên nó mới là đại lượng phải làm giảm.
+    //
+    // Dời điểm hẹn KHÔNG cắt được nó (đo: dự trữ 95 -> 109, xấu hơn — xem
+    // `hubNearFleet`). Cách còn lại là sửa chính ĐỊNH NGHĨA: xe không cần bò tới
+    // ĐÚNG ô xe tiếp liệu đậu, nó chỉ cần tới được chỗ mà mai xe tiếp liệu VỚI
+    // TỚI. Mà xe tiếp liệu có `stepsToday` bước mỗi ngày, đi KHÔNG TỐN XĂNG, và
+    // đo trên m-11584 nó dùng 8/640 bước cả trận.
+    //
+    // Số này là bán kính (theo BƯỚC của xe tiếp liệu) coi như nó sẽ đi tới.
+    // 0 = hành vi cũ. Đặt vừa phải: xe tiếp liệu chỉ gặp được ~3-4 xe mỗi ngày
+    // nên không được coi như nó với tới tất cả.
+    int reserveSlackSteps = 0;
+
+    // [NK-26] BIÊN AN TOÀN cộng vào khoản dự trữ khi chấm lộ trình ĐÃ HOÀN TẤT
+    // (finalizeNode). 0 = hành vi cũ. Xem chú thích dài tại chỗ dùng: bất biến
+    // cũ cho phép kết thúc ngày với dư ĐÚNG 0 xăng, và 10% lượt (xe,ngày) trên
+    // 19 trận thật kết thúc với dư <= 2 — mỗi lượt là một lần tung đồng xu với
+    // việc điểm hẹn dời chỗ. Cái giá bị chặn tự nhiên vì bot nghẽn BƯỚC chứ
+    // không nghẽn xăng (thừa 36,6 xăng, thừa 0,0 bước mỗi lượt).
+    //
+    // QUÉT GIÁ TRỊ, ghép cặp 13 bản đồ x 3 hạt (n=39), cùng một binary chỉ khác
+    // biến môi trường — LOẠI (B-A) và t:
+    //     biên  6:  -0,18  (t=-0,18)   <-- MIỄN PHÍ, chốt ở đây
+    //     biên  8:  -2,10  (t=-2,50)
+    //     biên 10:  -2,44  (t=-3,28)
+    //     biên 14:  -7,23  (t=-4,55)
+    // Ở biên 6 cổng cơ chế MỞ mà không mất điểm: lượt nạp +1,08 (t=3,17), bước
+    // dùng +0,83 (t=3,39), xăng cấp +3,23 (t=1,75); loại/phần trung tính.
+    //
+    // HẰNG SỐ TUYỆT ĐỐI, không co giãn theo dung tích bình — 13 bản đồ trên đã
+    // trải từ 64 tới 128 xăng và 6 miễn phí trên cả dải. Ở bình rất lớn (200+)
+    // nó thành không đáng kể, tức vô hại chứ không hại. Muốn cho co giãn thì
+    // phải đo riêng, đừng suy ra.
+    int bienAnToanXang = 6;
+
     // [NK-07] Xep `ready` ("con du xang ve toi diem hen") LEN DAU thuoc do lo
     // trinh — bien kha thi nhien lieu tu SO HANG thanh RANG BUOC. Xem cat nghia
     // day du tai routeScore va muc NK-07 trong NHAT_KY_TOI_UU.md.

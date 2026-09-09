@@ -56,6 +56,12 @@ struct BeamContext {
     // Xăng tối thiểu để từ mỗi ô về tới hub gần nhất (minFuelToNearestHub).
     // nullptr khi đội KHÔNG có xe tiếp liệu — khi đó quay về dùng fuelFloor.
     const std::vector<int>* hubReserve = nullptr;
+    // Đ4: bảng giá trị ngày mai (nullptr = không dùng, giữ khoá `fuel` cũ).
+    const BangGiaTriMai* giaTriMai = nullptr;
+    // [NK-26] BIÊN AN TOÀN cộng thêm vào khoản dự trữ, CHỈ khi chấm lộ trình đã
+    // hoàn tất (finalizeNode) — KHÔNG áp lúc cắt tỉa tầng trung gian. Xem chú
+    // thích tại chỗ dùng. 0 = hành vi cũ.
+    int bienAnToan = 0;
 };
 
 // Khoản nhiên liệu xe PHẢI giữ lại khi kết thúc ngày tại ô `cell`.
@@ -183,9 +189,14 @@ inline void collectAlongPath(const BeamContext& ctx, const std::vector<int>& led
 //   TỔNG +5 trên 4950 phần = +0,1%. Bốn cặp dương, năm cặp âm.
 // Vô hiệu. Nhiễu một cặp tới ±45 nên phép đo này chỉ phân biệt được hiệu ứng
 // lớn hơn ~2%; nếu có lợi ích thì nó nhỏ hơn thế.
+// `endCell` = ô xe dừng lại. Cần cho Đ4 (giá trị ngày mai phụ thuộc VỊ TRÍ, chứ
+// không chỉ lượng xăng còn); truyền -1 nếu nơi gọi không biết.
 inline Score routeScore(const BeamContext& ctx, int newMatch, int newDaily, int pieces, bool ready,
-                        int fuel, int t) {
+                        int fuel, int t, int endCell = -1) {
     if (ctx.lastDay) return {newMatch, newDaily, pieces, -t, 0, 0};
+    // Đ4: khoá "để dành cho ngày mai" đo bằng SỐ LOẠI với tới được từ chỗ dừng,
+    // thay vì bằng lượng xăng thô. Cùng đơn vị với tiêu chí #2.
+    if (ctx.giaTriMai && endCell >= 0) fuel = ctx.giaTriMai->giaTri(endCell, fuel);
     if (!(ctx.protectFuture & kProtectOn))
         return {newMatch, newDaily, pieces, ready ? 1 : 0, fuel, -t};
 
@@ -213,8 +224,42 @@ inline Score routeScore(const BeamContext& ctx, int newMatch, int newDaily, int 
     // gop nguong vao requiredFuelReserve nen no ap ca luc cat tia, lam beam uu
     // tien nhanh nhieu xang o MOI tang -> tuyen nong di -> hong ngay (m-2893
     // 538->532, m-2160 448->439). Chi ap o khau KET THUC lo trinh.
-    if (ctx.protectFuture & kProtectReadyHard)
+    if (ctx.protectFuture & kProtectReadyHard) {
+        // ---- [NK-29] `ready` KHÔNG ĐƯỢC PHỦ QUYẾT MỘT LOẠI MỚI ----
+        //
+        // [NK-07] xếp `ready` lên đầu bảng và đo ra thắng thật (+3,87 tới +6,29
+        // loại). Nhưng nó xếp TUYỆT ĐỐI: một tuyến ghé quán CHƯA AI PHỦ mà kết
+        // thúc ở chỗ không về nổi trạm sẽ thua sạch một tuyến an toàn KHÔNG thêm
+        // loại nào.
+        //
+        // ĐO TRÊN 6 TRẬN THẬT (2026-09-09), lớp 32 quán/32 loại (mỗi quán một
+        // loại, nên "quán trùng" = mất trắng 1 điểm tiêu chí #2):
+        //   319 lượt xe ĐI VÒNG tới quán đã có xe khác phủ
+        //   trong đó 228 (71%) xảy ra khi VẪN CÒN quán chưa ai phủ trong tầm với
+        //   -> ~38 lượt bỏ lỡ mỗi trận, trong khi khoảng thiếu tới 320 chỉ ~24
+        // Tức lãng phí LỚN HƠN khoảng thiếu: 93% không phải trần.
+        //
+        // Cân lại cho đúng giá: mất một loại là mất CHẮC CHẮN 1 điểm tiêu chí #2;
+        // kết thúc không an toàn chỉ là RỦI RO, và đã có hai lớp chặn khác —
+        // biên an toàn [NK-26] ở finalizeNode, và pha cứu xe tê liệt 2e''
+        // [NK-23]. Nên khoá đầu đổi từ `ready` thành `ready HOẶC phủ thêm loại
+        // mới trong ngày`: tuyến an toàn và tuyến mở thêm loại cùng ở hạng nhất,
+        // rồi mới so tiếp bằng newMatch/newDaily.
+        //
+        // ĐO RA XẤU, ĐÃ GỠ (2026-09-09). Bản thử: khoá đầu = `ready || newDaily>0`.
+        // Thử nhanh 5 bản đồ (loại/ngày luỹ kế): 304->292, 293->292, 303->298,
+        // 296->296, 297->302 — tổng −13.
+        //
+        // VÌ SAO LẬP LUẬN SAI: con số "228/319 lượt bỏ lỡ" dẫn ở trên tính tầm
+        // với bằng SỐ BƯỚC, KHÔNG tính xăng. Mà ràng buộc thật của xe là *còn đủ
+        // xăng về trạm*, không phải còn đủ bước. Nên phần lớn 228 lượt đó là
+        // những lượt đi tới sẽ làm xe MẮC KẸT — đúng thứ [NK-07] chặn và đã đo ra
+        // +3,87 tới +6,29 loại. Nới `ready` là undo [NK-07].
+        //
+        // Muốn đào lại hướng này thì phải đo lại tầm với theo XĂNG (minFuelTo tới
+        // quán chưa phủ + minFuelToNearestHub từ đó), không phải theo bước.
         return {ready ? 1 : 0, newMatch, newDaily, pieces, fuel, -t};
+    }
     return {newMatch, newDaily, ready ? 1 : 0, pieces, fuel, -t};
 }
 
@@ -224,7 +269,31 @@ inline RouteResult finalizeNode(const BeamContext& ctx, const std::vector<int>& 
                                 const BeamNode& node) {
     uint32_t mask = ctx.router.activeMask(node.t);
     bool atHub = ctx.router.isHubCell(node.cell, mask);
-    bool readyHere = atHub || node.fuel >= requiredFuelReserve(ctx, node.cell);
+    // ---- [NK-26] BIÊN AN TOÀN CHO ĐIỀU KIỆN KẾT THÚC NGÀY ----
+    //
+    // Bất biến cũ là `xăng cuối >= dự trữ`, biên BẰNG 0. Đo trên 1152 lượt
+    // (xe, ngày) của 19 trận thật: 10% số lượt kết thúc với dư <= 2 xăng. Mỗi
+    // lượt như thế là một lần tung đồng xu — khoản dự trữ tính theo điểm hẹn
+    // HÔM NAY, mà điểm hẹn dựng lại mỗi ngày và dời chỗ tự do.
+    //
+    // Vết ở m-14355: xe 3 kết thúc ngày 3 với 12 xăng, dự trữ tại đó là 10 ->
+    // `ready` thoả với dư đúng 2. Sang ngày 4 điểm hẹn dời, dự trữ tại CHÍNH ô
+    // đó thành 17 -> 12 < 17, kẹt vĩnh viễn. Xe 7 y hệt. Trận còn 83% trong khi
+    // cùng cấu hình bình thường đạt 95-98%; 3/6 xe nằm chết 5-6 ngày = mất 25%
+    // năng lực đội. 4/19 trận dính lớp lỗi này.
+    //
+    // VÌ SAO CÁI GIÁ BỊ CHẶN: cũng trên 1152 lượt đó, bot NGHẼN BƯỚC chứ không
+    // nghẽn xăng — thừa 0,0 bước và thừa 36,6 xăng mỗi lượt; 85% số lượt kết
+    // thúc còn dư xăng nhưng hết sạch bước. Nên biên an toàn chỉ ràng buộc ~15%
+    // số lượt đang thực sự eo hẹp, phần còn lại không bị chạm tới.
+    //
+    // VÌ SAO ĐẶT Ở ĐÂY chứ không trong `requiredFuelReserve`: lần thử
+    // 2026-08-17 siết ngưỡng ngay trong `requiredFuelReserve` nên nó áp CẢ lúc
+    // cắt tỉa tầng trung gian của beam, làm beam ưu tiên nhánh nhiều xăng ở mọi
+    // tầng -> tuyến nông đi -> hỏng ngay (m-2893 538->532, m-2160 448->439).
+    // `beamScore` gọi thẳng `requiredFuelReserve`, nên đặt biên ở finalizeNode
+    // giữ nguyên khâu cắt tỉa và chỉ đổi cách chấm lộ trình ĐÃ HOÀN TẤT.
+    bool readyHere = atHub || node.fuel >= requiredFuelReserve(ctx, node.cell) + ctx.bienAnToan;
     RouteResult best;
     best.actions = node.actions;
     best.collected = node.collected;
@@ -235,7 +304,7 @@ inline RouteResult finalizeNode(const BeamContext& ctx, const std::vector<int>& 
     best.usedSteps = node.t;
     best.ready = readyHere;
     best.score = routeScore(ctx, node.newMatch, node.newDaily, node.pieces, readyHere, best.endFuel,
-                            node.t);
+                            node.t, node.cell);
 
     // ĐÃ THỬ VÀ BÁC BỎ (2026-08-15): nới điều kiện thành
     // `!readyHere || (node.pieces == 0 && node.fuel < fuelCapacity)` để xe RẢNH
@@ -287,12 +356,17 @@ inline RouteResult finalizeNode(const BeamContext& ctx, const std::vector<int>& 
 
 inline RouteResult rolloutNode(const BeamContext& ctx, const std::vector<int>& ledger, BeamNode node) {
     const size_t spotCount = std::min<size_t>(ctx.spotCell.size(), 128);
-    
+    // Chi xet du tru khi doi THAT SU co diem nap va con ngay mai de lo. Khong co
+    // `hubReserve` thi `requiredFuelReserve` roi ve `fuelFloor` (~91% xang hien
+    // co) va moi phuong an deu bi coi la khong an toan -> uu tien suy bien.
+    const bool xetDuTru = ctx.hubReserve != nullptr && !ctx.lastDay;
+
     auto stepToNext = [&](bool onlyNewBrand) -> bool {
         if (std::chrono::steady_clock::now() >= ctx.deadline) return false;
         uint32_t mask = ctx.router.activeMask(node.t);
         int bestSpot = -1;
         double bestSteps = kInf;
+        bool bestAnToan = false;
         PathOption bestOpt;  // BẢN SAO — không giữ tham chiếu/con trỏ vào cache
                              // của router qua nhiều lần gọi routes() liên tiếp
                              // (mỗi lần gọi có thể chèn thêm vào cache_ và làm
@@ -336,14 +410,42 @@ inline RouteResult rolloutNode(const BeamContext& ctx, const std::vector<int>& l
             // tiết kiệm xăng chỉ đơn giản bị loại ở bước chấm điểm. Việc tiết
             // kiệm nhiên liệu nay do NGÂN SÁCH SAN ĐỀU (agentFuelFloor trong
             // planTeamDay) đảm nhiệm — cắm thẳng vào thước đo sẵn có.
+            // ---- GIU KHOAN DU TRU NGAY TRONG LUC GAT ----
+            //
+            // Buoc gat tham lam von MU voi khoan du tru: no di toi quan gan
+            // nhat bat ke toi noi co con bo ve duoc diem hen khong. Chi toi
+            // `finalizeNode` moi phat hien, va luc do CA lan vet bi vut — vi noi
+            // goi (pha 2e) doi `endFuel >= requiredFuelReserve`. Tuc MOT nuoc di
+            // tham lam sai lam hong TOAN BO phan vet, ke ca khi co mot quan khac
+            // vua an toan vua ghe duoc.
+            //
+            // Do bang `HEX_DBG_BOSOT` tren m-11585 ([NK-13]): 17/30 luot xe-ngay
+            // con thua buoc VAN con quan ghe duoc ma khong pha `ready`.
+            //
+            // Nay quet ca bien Pareto va uu tien TUYET DOI phuong an con giu
+            // duoc du tru; het cach an toan moi roi ve hanh vi cu (nen xe khong
+            // bao gio dung im chi vi can than). Do [NK-16], n=18:
+            //   LOAI +5,33 (t=+2,87)  PHAN +6,83 (t=+1,82)  XANGCAP +5,44 (t=+2,10)
             const auto& options = ctx.router.routes(node.cell, node.fuel, mask, ctx.spotCell[s], ctx.budgetSteps);
-            if (!options.empty()) {
-                const auto& opt = options.front();
-                double score = opt.steps - ledger[s] * 2.0;
-                if (node.t + opt.steps <= ctx.budgetSteps && score < bestSteps) {
+            const PathOption* chon = nullptr;
+            bool chonAnToan = false;
+            for (const auto& opt : options) {
+                if (node.t + opt.steps > ctx.budgetSteps) continue;
+                const bool anToan =
+                    !xetDuTru || opt.endFuel >= requiredFuelReserve(ctx, ctx.spotCell[s]);
+                if (!chon || (anToan && !chonAnToan)) {
+                    chon = &opt;
+                    chonAnToan = anToan;
+                }
+                if (chonAnToan) break;  // options xep theo buoc tang dan
+            }
+            if (chon) {
+                double score = chon->steps - ledger[s] * 2.0;
+                if ((chonAnToan && !bestAnToan) || (chonAnToan == bestAnToan && score < bestSteps)) {
                     bestSteps = score;
                     bestSpot = static_cast<int>(s);
-                    bestOpt = opt;
+                    bestOpt = *chon;
+                    bestAnToan = chonAnToan;
                     haveOpt = true;
                 }
             }
@@ -452,6 +554,88 @@ inline RouteResult buildRouteFromSpotOrder(const BeamContext& ctx,
         if (!pick) continue;
         PathOption chosen = *pick;  // SAO CHÉP: routes() sau đó có thể làm hỏng tham chiếu
         collectAlongPath(ctx, ledger, node, chosen);
+    }
+    return rolloutNode(ctx, ledger, node);  // vét nốt ngân sách thừa
+}
+
+// DỰNG TUYẾN TỪ MỘT *TẬP* QUÁN (không phải một DÃY) — dùng cho khâu vá phủ loại.
+//
+// VÌ SAO CẦN [NK-27]: `buildRouteFromSpotOrder` ở trên bám CỨNG thứ tự đưa vào,
+// và quán nào không tới nổi trong ngân sách thì `continue` — ÂM THẦM RỤNG. Nên
+// chèn một quán vào giữa dãy đẩy cả đuôi vượt ngân sách và đuôi rụng theo. Đo
+// được (ghi tại pha 2b, 2026-08-28): chèn 1 quán làm xe ĐÁNH RƠI 2 quán khác,
+// nên tổng loại toàn đội GIẢM và phép chèn bị từ chối — khâu vá thử 5-16 loại
+// mỗi ngày mà chỉ chèn nổi 0-5.
+//
+// Mà với tiêu chí #2 thì THỨ TỰ KHÔNG QUAN TRỌNG, chỉ TẬP QUÁN ghé được mới
+// quan trọng. Nên ở đây mỗi bước tự chọn quán CÒN LẠI ít bước nhất (nearest-next
+// trên tập) thay vì bám dãy. Không còn "đuôi" để mà rụng.
+//
+// Rẻ hơn bản cũ chứ không đắt hơn: pha 2b trước phải thử k+1 vị trí chèn, mỗi vị
+// trí dựng lại cả tuyến (12 lần dựng cho tuyến 11 quán). Bản này dựng ĐÚNG MỘT
+// LẦN cho mỗi (xe, quán). Chi phí O(k^2) lần TRA BẢNG (~2,7 µs) với k~6-8 là
+// không đáng kể so với một lần dựng tuyến.
+inline RouteResult buildRouteFromSpotSet(const BeamContext& ctx,
+                                         const hexsim::AgentState& agent,
+                                         const std::vector<int>& want,
+                                         const std::vector<int>& ledger) {
+    BeamNode node;
+    node.cell = hex::offsetToIndex(agent.pos, ctx.match.grid.width);
+    node.fuel = agent.fuel;
+    node.t = 0;
+    // SÀNG BẰNG KHOẢNG CÁCH LỤC GIÁC TRƯỚC KHI TRA BẢNG. Bản đầu gọi
+    // `router.routes()` cho MỌI quán còn lại ở MỖI bước (k^2/2 lần) và chậm thảm
+    // hại — vì `routes()` không phải luôn ~2,7 µs: gặp cặp (mask, đích) MỚI thì
+    // nó phải DỰNG BẢNG (~2 ms). Test ngân sách 5 ms tụt 71 -> 4 phần.
+    // Nay chỉ tra bảng cho vài ứng viên gần nhất theo khoảng cách lục giác (rẻ,
+    // không cần Dijkstra), nên số lần tra về mức tuyến tính như bản cũ.
+    constexpr int kUngVienMoiBuoc = 3;
+    std::vector<char> xong(want.size(), 0);
+    const int W = ctx.match.grid.width;
+    for (;;) {
+        const uint32_t mask = ctx.router.activeMask(node.t);
+        const auto oHienTai = hex::indexToOffset(node.cell, W);
+        std::vector<std::pair<int, int>> gan;  // (khoảng cách lục giác, index)
+        for (size_t i = 0; i < want.size(); ++i) {
+            if (xong[i]) continue;
+            const int spot = want[i];
+            if (spot < 0 || spot >= static_cast<int>(ctx.spotCell.size())) { xong[i] = 1; continue; }
+            if (spot < 128 && node.visited.test(spot)) { xong[i] = 1; continue; }
+            if (ledger[spot] <= 0) { xong[i] = 1; continue; }
+            gan.emplace_back(
+                hex::hexDistance(oHienTai, hex::indexToOffset(ctx.spotCell[spot], W)),
+                static_cast<int>(i));
+        }
+        if (gan.empty()) break;
+        if (gan.size() > static_cast<size_t>(kUngVienMoiBuoc))
+            std::partial_sort(gan.begin(), gan.begin() + kUngVienMoiBuoc, gan.end());
+        else
+            std::sort(gan.begin(), gan.end());
+
+        int chonIdx = -1, chonSteps = std::numeric_limits<int>::max();
+        PathOption chonOpt;
+        const size_t thu = std::min<size_t>(gan.size(), kUngVienMoiBuoc);
+        for (size_t j = 0; j < thu; ++j) {
+            const int i = gan[j].second;
+            const auto& options = ctx.router.routes(node.cell, node.fuel, mask,
+                                                    ctx.spotCell[want[i]], ctx.budgetSteps);
+            for (const auto& opt : options) {  // xếp theo bước tăng dần
+                if (node.t + opt.steps > ctx.budgetSteps) continue;
+                if (opt.steps < chonSteps) {
+                    chonSteps = opt.steps;
+                    chonIdx = i;
+                    chonOpt = opt;
+                }
+                break;
+            }
+        }
+        if (chonIdx < 0) {
+            // Không ứng viên gần nào tới nổi -> loại chúng rồi thử lớp tiếp theo.
+            for (size_t j = 0; j < thu; ++j) xong[gan[j].second] = 1;
+            continue;
+        }
+        xong[chonIdx] = 1;
+        collectAlongPath(ctx, ledger, node, chonOpt);
     }
     return rolloutNode(ctx, ledger, node);  // vét nốt ngân sách thừa
 }
