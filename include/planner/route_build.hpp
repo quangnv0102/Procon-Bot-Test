@@ -62,6 +62,10 @@ struct BeamContext {
     // hoàn tất (finalizeNode) — KHÔNG áp lúc cắt tỉa tầng trung gian. Xem chú
     // thích tại chỗ dùng. 0 = hành vi cũ.
     int bienAnToan = 0;
+    // [NK-39] Trường bước từ MỖI quán ra toàn bản đồ, dựng một lần mỗi ngày
+    // (xem planTeamDay). Chỉ dùng để XẾP HẠNG ứng viên đổi thứ tự trong
+    // `localSearchSpotOrder` — không thay thước đo. nullptr = hành vi cũ.
+    const std::vector<StepField>* truongQuan = nullptr;
 };
 
 // Khoản nhiên liệu xe PHẢI giữ lại khi kết thúc ngày tại ô `cell`.
@@ -686,6 +690,31 @@ inline RouteResult localSearchSpotOrder(const BeamContext& ctx,
     // Đó cũng là lý do bản gốc dùng thẳng bộ định tuyến (vốn xử lý cả hai chiều)
     // thay vì ma trận khoảng cách — lựa chọn thiết kế đó ĐÚNG, không phải làm ẩu.
     // Muốn đi tiếp thì phải là xấp xỉ HAI CHIỀU (bước và xăng), không phải một số.
+    // ĐÃ THỬ VÀ BÁC BỎ [NK-39] (2026-09-10) — QUÉT TRỌN LÂN CẬN BẰNG MA TRẬN BƯỚC.
+    //
+    // Ý tưởng (nghe rất vững, và chú thích ngay trên còn tự gợi ý): 12 nước bốc
+    // ngẫu nhiên chỉ là lấy mẫu 19% lân cận của tuyến 7 quán, mà mỗi nước lại
+    // phải DỰNG LẠI TUYẾN THẬT. Thay bằng: dựng một ma trận bước quán-quán mỗi
+    // ngày (|quán| lượt Dijkstra, ~1-3 ms), quét TRỌN 63 nước 2-opt/Or-opt bằng
+    // ma trận (~450 phép cộng), rồi chỉ dựng thật 3 ứng viên tốt nhất, lặp 4
+    // vòng, có nhận cả nước đi ngang bình nguyên (điểm hoà mà ít bước hơn).
+    //
+    // ĐO A/B GHÉP CẶP, 10 bản đồ x 3 seed:
+    //     LOAI  -1,13 (t=-1,26)   PHAN +0,87 (t=0,36)   CHETXANG 0 -> 1
+    // Loại là tiêu chí #2, xếp TRÊN phần — nên đây là lỗ ròng.
+    //
+    // VÌ SAO HỎNG, đúng như chú thích 2026-08-28 ngay dưới đã cảnh báo: ma trận
+    // MỘT CHIỀU theo BƯỚC thiên vị tuyến TỐN XĂNG (đường bộ 1 bước/2 xăng, đồng
+    // bằng 2 bước/1 xăng). Xếp hạng bằng nó thì ba ứng viên được dựng thật đều
+    // là loại tốn xăng, `fuelSum` tụt, và ở bản đồ eo hẹp thì đẻ ra xe chết xăng.
+    //
+    // BA PHÉP ĐO ĐI KÈM, đáng nhớ hơn cả kết quả A/B (đèn đo HEX_DBG_VONG, còn
+    // giữ trong day_plan.hpp):
+    //   1. Tuyến bot dài hơn TSP CHÍNH XÁC trên cùng tập quán 12-14% — có thật.
+    //   2. Nhưng sắp lại chính xác cũng không đổi được thành phần: xem [NK-40].
+    //   3. Bot đã đi 1,80-1,97 bước/nước đi (sàn đồng bằng là 2,0) và dùng đường
+    //      bộ gấp 1,2-3,5 lần tỉ lệ có trên bản đồ. Không còn gì để vắt ở đây.
+
     const int kTries = 12;
     for (int t = 0; t < kTries; ++t) {
         if (std::chrono::steady_clock::now() >= ctx.deadline) break;
@@ -826,6 +855,25 @@ inline RouteResult beamSearchPatrol(const BeamContext& ctx, const hexsim::AgentS
             // đang trên đường tới), cho phép ĐẾN TRƯỚC RỒI ĐỢI: nạp xảy ra ở
             // cuối bước max(lúc mình đến, lúc hub đến) — đúng semantics
             // "cùng ô >= 1 bước" của thể lệ/simulator.
+            //
+            // ĐÃ THỬ VÀ BÁC BỎ (2026-09-10) — thêm chốt `&& !ctx.lastDay`.
+            //
+            // Lý lẽ: xăng còn lại sau ngày cuối đáng ĐÚNG BẰNG 0 (trận kết thúc
+            // ngay sau đó), mà chuyến về trạm tốn BƯỚC — thứ duy nhất thật sự
+            // khan hiếm (đo được: thừa 0,0 bước và thừa 36,6 xăng mỗi lượt
+            // xe-ngày). Và bốn pha nạp xăng khác (2c, 2e'', 2e''', bể tuyến theo
+            // vùng) đều đã có chốt lastDay, chỉ nhánh này thiếu. Triệu chứng có
+            // thật: m-15270 ngày cuối tổng xăng đội tuần tra TĂNG 2213 -> 2280,
+            // tức có xe đi nạp đầy rồi hết trận.
+            //
+            // ĐO RA: -0,94 loại (t=-0,92), -0,11 phần — trung tính, dấu âm.
+            // n=36 (12 bản đồ x 3 hạt giống).
+            //
+            // VÌ SAO LẬP LUẬN ĐÚNG MÀ BẢN SỬA HỎNG: nhánh này KHÔNG CHỈ để nạp
+            // xăng — dọc đường tới hub xe vẫn thu udon ở mọi quán đi ngang qua
+            // (collectAlongPath). Chốt lastDay xoá CẢ LỰA CHỌN TUYẾN chứ không
+            // phải chỉ xoá động cơ nạp. Muốn làm đúng thì giữ nhánh nhưng bỏ
+            // phần thưởng "đầy bình" ở ngày cuối, chứ không chặn nhánh.
             if (node.fuel < ctx.match.fuelCapacity) {
                 for (const auto& hub : ctx.router.hubs()) {
                     if (hub.cell < 0) continue;
@@ -858,11 +906,27 @@ inline RouteResult beamSearchPatrol(const BeamContext& ctx, const hexsim::AgentS
             }
         }
         if (children.empty()) break;
-        std::sort(children.begin(), children.end(),
-                  [&ctx](const BeamNode& a, const BeamNode& b) {
-                      return a.beamScore(requiredFuelReserve(ctx, a.cell)) >
-                             b.beamScore(requiredFuelReserve(ctx, b.cell));
-                  });
+        // ĐÃ THỬ VÀ BÁC BỎ [NK-43] (2026-09-10) — cắt tỉa beam theo `requiredFuelReserve
+        // + bienAnToan` cho khớp với chuẩn `ready` mà finalizeNode dùng.
+        //
+        // Lý lẽ: `beamScore` xếp cờ "còn đủ xăng" TRÊN số phần nhưng dùng ngưỡng
+        // TRẦN, trong khi `ready` đòi thêm +6 — nên beam dẫn đường tới nhánh
+        // "trông an toàn" mà lúc chốt lại bị đánh dấu không ready, rồi pha 2e'
+        // chặt cụt. Đo được 15-19 nhát chặt mỗi trận, mỗi nhát lấy 26-46 bước và
+        // tới 3 quán (có ca `buoc 16->0 quan 2->0`: xe không làm gì cả ngày).
+        //
+        // CỔNG CƠ CHẾ KHÔNG MỞ: số nhát chặt 19->12 (m-24936), 15->15 (m-24942),
+        // 3->4 (m-24949). Vì `beamScore` chỉ XẾP HẠNG anh em cùng tầng chứ không
+        // loại bỏ; siết ngưỡng thì cả tầng cùng rớt cờ và thứ tự lại rơi về số
+        // phần như cũ. Muốn có tác dụng phải LOẠI HẲN nhánh không an toàn — đúng
+        // thứ đã hỏng ở thời m-0638 (xe đứng im vì quá cẩn thận).
+        //
+        // KẾT LUẬN: nhát chặt của 2e' là ĐÚNG — tuyến đó thật sự không về nổi
+        // trạm. Không vá được bằng cách siết tìm kiếm (NK-43) cũng không vá được
+        // bằng cách vét lại sau khi chặt (NK-41). Muốn hết chặt thì vị trí ĐIỂM
+        // HẸN và các TUYẾN phải được quyết cùng lúc, chứ không phải tuần tự như
+        // hiện nay (pass 0 lập tuyến theo hub cũ -> pass 1 dời hub -> tuyến thành
+        // không an toàn -> 2e' chặt).
         if (static_cast<int>(children.size()) > opts.beamWidth) children.resize(opts.beamWidth);
         for (const auto& child : children) {
             RouteResult candidate = finalizeNode(ctx, ledger, child);

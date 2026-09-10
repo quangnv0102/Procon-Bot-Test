@@ -208,6 +208,16 @@ struct PlannerOptions {
     // phải đo riêng, đừng suy ra.
     int bienAnToanXang = 6;
 
+    // [NK-34] THOÁT SỚM KHI LNS ĐÃ HỘI TỤ — phần trăm ngân sách ngày dùng làm
+    // "kiên nhẫn": nếu chừng ấy thời gian trôi qua mà nghiệm tốt nhất không khá
+    // hơn thì dừng LNS và nộp luôn. 100 = không bao giờ thoát sớm (hành vi cũ).
+    //
+    // VÌ SAO CẦN: tiêu chí #4 chấm tổng thời gian phản hồi và phân định khi ba
+    // tiêu chí trên hoà. Bot đốt trọn ngân sách MỌI ngày và đã THUA HẲN MỘT TRẬN
+    // vì thế (m-15250: hoà tuyệt đối 9 loại/90 TC2/690 phần, thua vì chậm
+    // 1 743 ms). Mà thời gian đó thừa — gấp 12 lần ngân sách không đổi điểm.
+    int kienNhanLnsPhanTram = 20;
+
     // [NK-07] Xep `ready` ("con du xang ve toi diem hen") LEN DAU thuoc do lo
     // trinh — bien kha thi nhien lieu tu SO HANG thanh RANG BUOC. Xem cat nghia
     // day du tai routeScore va muc NK-07 trong NHAT_KY_TOI_UU.md.

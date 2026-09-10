@@ -62,6 +62,9 @@ struct TeamState {
     std::set<int> distinctTypesToday;                        // reset mỗi ngày
     long long fuelDelivered = 0;
     long long refuelEvents = 0;
+    // [NK-31] So luot xe toi noi ma kho DA CAN — cong suc di toi do la vut di.
+    // Chi de DO co che; khong anh huong luat choi.
+    long long wastedVisits = 0;
 
 private:
     friend struct Match;
@@ -256,7 +259,10 @@ struct Match {
         auto key = std::make_pair(static_cast<int>(agentIdx), di);
         if (team.visitedTodayByAgentDest.count(key)) return;  // xe này đã ghé điểm này hôm nay
         team.visitedTodayByAgentDest.insert(key);
-        if (team.stock[di] <= 0) return;  // kho của đội đã cạn hôm nay
+        if (team.stock[di] <= 0) {
+            ++team.wastedVisits;  // [NK-31] toi noi ma kho da can -> lang phi
+            return;
+        }
         --team.stock[di];
         ++team.totalPortionsCollected;
         int type = destinations[di].franchiseId;
