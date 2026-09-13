@@ -1,6 +1,6 @@
 #include <iostream>
 
-#include "../include/strategy.hpp"
+#include "plan/strategy.hpp"
 
 using hex::Offset;
 using namespace hexsim;

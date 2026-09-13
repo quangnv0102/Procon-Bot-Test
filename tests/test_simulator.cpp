@@ -1,6 +1,6 @@
 #include <iostream>
 
-#include "../include/simulator.hpp"
+#include "game/simulator.hpp"
 
 using hex::Offset;
 using namespace hexsim;

@@ -2,7 +2,7 @@
 #include <set>
 #include <string>
 
-#include "../include/wire.hpp"
+#include "proto/wire.hpp"
 
 using namespace hexwire;
 

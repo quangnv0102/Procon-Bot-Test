@@ -1,13 +1,17 @@
 .env
 logs/
+build/
 *.exe
+*.dll
 *_body_*.json
 .claude/
-examples
-tools
-HEXUDON_BOT_SPEC.md
-thele
-*.html
-tailieuapi
+# dữ liệu / tài liệu không đưa lên git
 phantich
-THIET_KE_BOT_V2.md
+thele
+tailieuapi
+docs/HEXUDON_BOT_SPEC.md
+*.html
+
+tools
+CLAUDE.md
+__pycache__/

@@ -1,8 +1,8 @@
 #include <iostream>
 #include <string>
 
-#include "../include/planner.hpp"
-#include "../include/strategy.hpp"
+#include "plan/planner.hpp"
+#include "plan/strategy.hpp"
 
 using hex::Offset;
 using namespace hexsim;

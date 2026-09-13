@@ -1,6 +1,6 @@
 #include <iostream>
 
-#include "../include/pathfinding.hpp"
+#include "game/pathfinding.hpp"
 
 using hex::Offset;
 using namespace hexpath;

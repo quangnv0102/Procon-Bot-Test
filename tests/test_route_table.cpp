@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-#include "../include/route_table.hpp"
+#include "plan/route/route_table.hpp"
 
 using namespace hexplanner;
 

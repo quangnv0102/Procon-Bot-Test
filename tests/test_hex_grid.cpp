@@ -3,7 +3,7 @@
 #include <set>
 #include <vector>
 
-#include "../include/hex_grid.hpp"
+#include "game/hex_grid.hpp"
 
 using hex::Offset;
 
