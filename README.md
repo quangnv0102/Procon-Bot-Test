@@ -1,43 +1,35 @@
 # HEXUDON bot C++ — Procon Việt Nam 2026
 
-Bot tự chứa hoàn toàn (chỉ cần `g++` và `curl` có sẵn trên máy), gồm: hình học
-lục giác even-r, tìm đường Pareto (bước ↔ nhiên liệu), simulator đúng thể lệ,
-planner beam search đa chặng + hub tiếp liệu + vá phủ loại, adapter wire format
-chính thức và client HTTP.
+Bot điều khiển xe tuần tra và xe tiếp liệu trên lưới lục giác even-r để thu udon. Viết bằng C++17 header-only,
+không phụ thuộc thư viện ngoài: hình học lục giác, tìm đường Pareto (bước ↔ nhiên liệu), mô phỏng luật, bộ lập
+kế hoạch, TLS và WebSocket đều tự viết.
 
-## Build
+Thứ tự tiêu chí thắng mà bot tối ưu theo: **số loại udon cả trận > tổng số loại mỗi ngày > tổng số phần >
+thời gian phản hồi**.
+
+## Yêu cầu
+
+- Windows (TLS dùng Schannel, mạng dùng Winsock).
+- `g++` hỗ trợ C++17 (MinGW).
+- `curl.exe` trong `PATH` cho các lời gọi HTTP.
+- Git Bash để chạy `build.sh`.
+
+## Build và test
 
 ```bash
-cd bot-cpp
 ./build.sh          # client + arena vào build/
-./build.sh tests    # 7 bộ test, chạy luôn
-./build.sh tools    # selfplay_setup, fuel_trace, do_nhan, kiem_doihinh, tls_probe, ws_probe, ws_echo
-./build.sh all
+./build.sh tests    # biên dịch 8 bộ test rồi chạy luôn
 ```
 
-Biên dịch tay: `g++ -std=c++17 -O3 -Isrc ... src/client/main.cpp -lws2_32 -lsecur32 -lcrypt32` (xem `run.bat`).
+Biên dịch tay client:
 
-## Thi đấu thật
+```bash
+g++ -std=c++17 -O3 -Isrc -static-libgcc -static-libstdc++ -o build/client.exe src/client/main.cpp -lws2_32 -lsecur32 -lcrypt32
+```
 
-Đã đối chiếu với tài liệu API chính thức của BTC (transport HTTP) — khớp hoàn
-toàn, không cần chỉnh gì thêm:
+## Thi đấu
 
-- Base URL: `https://procon.ptit.edu.vn`, prefix `/api/v1/matches/{id}`.
-- 6 endpoint: `GET setup`, `POST assignment`, `GET start` (425 nếu chưa mở),
-  `GET state`, `POST actions`, `GET result`. Client tự retry khi gặp 425 ở cả
-  setup/assignment/start.
-- Header `Authorization: Bearer <token>`.
-- `pos = row*width + col`; `map.cells` là mảng 2D (0 đất, 1 đường, 2 núi, 3 ao)
-  — không có sẵn danh sách ô kề, bot tự tính hình học even-r.
-- Ngày đầu tiên = 0.
-- Hướng 0–5 (0=trên-trái, 1=trên-phải, 2=phải, 3=dưới-phải, 4=dưới-trái,
-  5=trái, thuận kim đồng hồ) — **đã kiểm chứng bằng test hình học độc lập**
-  (`test_wire.cpp::testDirectionLabelsMatchOfficialDoc`), không chỉ suy đoán.
-- Mã lỗi `E_NOT_ADJACENT / E_POND / E_STEP_OVERFLOW / E_NO_FUEL / E_BAD_FORMAT
-  / E_RATE_LIMIT` — client nhận diện mọi mã bắt đầu bằng `E_` là bị từ chối.
-
-Copy `.env.example` thành `.env` rồi điền token thật (xem token ở trang "Trận
-của tôi"):
+Tạo `.env` từ file mẫu rồi điền token của đội (xem ở trang "Trận của tôi"):
 
 ```bash
 cp .env.example .env
@@ -46,238 +38,73 @@ cp .env.example .env
 Chạy một trận:
 
 ```bash
-./build/client.exe MATCH_ID --log logs/match-MATCH_ID.jsonl
+./build/client.exe MATCH_ID
 ```
 
-Client sẽ: lấy `setup` → tự chọn loại agent bằng mô phỏng và nộp `[0,1,...]` →
-chờ `/start` → mỗi ngày nhận `state`, lập kế hoạch, nộp mảng hướng 0–5 phủ ĐÚNG
-tổng số bước → bị từ chối thì tự nộp lại phương án đứng-yên (luôn hợp lệ) →
-cuối trận lấy `result`.
+Trên Windows có thể dùng `run.bat MATCH_ID` để biên dịch rồi thi luôn. Log ghi vào
+`logs/match-MATCH_ID.jsonl`.
 
-Tuỳ chọn hay dùng:
+Một trận diễn ra như sau:
 
-```
---budget-ms 4000        trần TRÊN ngân sách lập kế hoạch mỗi ngày — chỉ có tác
-                        dụng khi daySeconds đủ rộng; ngày ngắn vẫn tự co theo
-                        deadline thật (đo được: chi phí 1 lượt gọi mạng chỉ
-                        ~120-140ms, đệm 350ms là đủ, xem README mục dưới)
---refuel-count -1       -1 = tự chọn số xe tiếp liệu bằng mô phỏng; 0/1/2 = ép
---poll-ms 250           chu kỳ poll (BTC bắt >= 200ms, quá nhanh nhận E_RATE_LIMIT/429)
-```
+1. Chờ trận mở, lấy `setup`, chọn số xe tiếp liệu (0–2) theo xăng, số bước và tầm phủ của bản đồ, rồi gửi đội
+   hình.
+2. Mỗi ngày nhận trạng thái, nộp một bản kế hoạch nhanh, sau đó nộp bản cải thiện nếu thật sự tốt hơn.
+3. Mọi gói tin được kiểm tra trước khi gửi. Lỗi đường truyền thì gửi lại; bị máy chủ bác thì nộp bản đứng yên.
 
-## Chạy khô (không cần mạng / tài khoản)
+Tuỳ chọn dòng lệnh:
+
+| Tuỳ chọn | Mặc định | Ý nghĩa |
+|---|---|---|
+| `--transport ws\|http` | `ws` | Đường truyền cho vòng ngày; không tự chuyển sang đường còn lại |
+| `--budget-ms N` | `30000` | Trần thời gian lập kế hoạch mỗi ngày; ngày ngắn thì tự co theo hạn nộp |
+| `--refuel-count N` | `-1` | `-1` là tự chọn, `0`/`1`/`2` là ép số xe tiếp liệu |
+| `--poll-ms N` | `250` | Chu kỳ gọi máy chủ, tối thiểu `200` |
+| `--log FILE` | `logs/match-ID.jsonl` | File log |
+| `--base-url URL`, `--token TOKEN` | đọc từ `.env` | Ghi đè cấu hình |
+
+## Chạy khô
+
+Không cần mạng hay tài khoản:
 
 ```bash
 ./build/client.exe --dry-run examples/dry_run_official.jsonl --budget-ms 400
 ```
 
-File JSONL: dòng đầu là setup, mỗi dòng sau là state một ngày (bỏ dòng `#`).
-In ra stdout: dòng 1 = assignment, mỗi dòng sau = payload actions của một ngày.
-Ngày mai nhận được payload thật của BTC thì dán vào file này để test trước khi
-vào trận.
+Dòng đầu của file JSONL là `setup`, mỗi dòng sau là trạng thái một ngày. Stdout in đội hình trước, sau đó là
+kế hoạch của từng ngày.
 
-## Đấu thử offline & xem bot hoạt động
+## Đấu thử offline
 
 ```bash
-./build/arena.exe --matches 10 --seed 1 --budget-ms 300 --verbose        # đấu baseline
-./build/arena.exe --matches 10 --seed 1 --budget-ms 300 --verbose --only 3  # soi 1 trận theo ngày
-./build/arena.exe --matches 6  --seed 7 --budget-ms 300 --mirror --verbose  # planner đấu chính nó
+./build/arena.exe --matches 10 --seed 1 --budget-ms 300                     # đấu với baseline greedy
+./build/arena.exe --matches 10 --seed 1 --budget-ms 300 --verbose --only 3  # soi một trận theo ngày
+./build/arena.exe --matches 6  --seed 7 --budget-ms 300 --mirror            # bộ lập kế hoạch đấu chính nó
+./build/arena.exe --matches 20 --seed 1 --budget-ms 300 --jobs 4            # chạy song song
 ```
 
-## Test
-
-```bash
-./build.sh tests
-```
-
-6 bộ: hex_grid (hình học even-r đối chiếu bảng parity), pathfinding (chi phí
-theo ô nguồn), simulator (giao thông/kho/nạp liệu/tiêu chí thắng), strategy
-(baseline), planner (đa chặng/hub/kho/validator/assignment), wire (bảng hướng
-0–5 roundtrip, parse ví dụ chính thức, đệm đúng số bước, né đậu trên đường).
-
-### Kiểm tra lại quyết định số xe tiếp liệu trên setup thật
-
-`examples/real_setup_m0305_stranding_bug.jsonl` là setup THẬT lấy từ trận
-`m-0305` (BTC, 2026-07-24) — trận này lộ ra bug thật: bot chọn 0 xe tiếp liệu
-cho map 32×32/8 xe/bình 200/10 ngày, khiến 4/8 xe hết xăng và mất hẳn nửa sau
-trận đấu (167 phần vs đối thủ 278–307). Đã sửa (xem `acceptRefuelCandidate` +
-`protectFuture` theo tỉ lệ trong `planner.hpp`). Kiểm tra lại bất cứ khi nào
-sửa `chooseAssignment`/`protectFuture`:
-
-```bash
-./build/client.exe --dry-run examples/real_setup_m0305_stranding_bug.jsonl 2>&1 >/dev/null | grep setup_ok
-# Phải luôn ra refuels >= 1 (thường 1 hoặc 2, có nhiễu do beam theo đồng hồ —
-# không bao giờ được là 0).
-```
-
-### Kiểm tra lại việc chia ngân sách thời gian công bằng giữa các xe
-
-`examples/real_setup_m0314_agent_starvation_bug.jsonl` là setup+state ngày 0
-THẬT lấy từ trận `m-0314` (BTC, 2026-07-24) — lộ ra bug: `beamSearchPatrol`
-chỉ kiểm tra hết giờ ở ĐẦU mỗi tầng tìm kiếm, không phải từng node. Trên map
-32×32/bình 400 (401 mức nhiên liệu), xe dẫn đầu được chia 117ms nhưng chạy hết
-1398ms — một mình "ăn" gần hết ngân sách của cả lượt — khiến 6/7 xe sau đó
-nhận deadline đã trôi qua, đứng yên cả ngày dù còn 15 điểm chưa ai ghé (pieces
-rơi từ 19 xuống 4). Đã sửa bằng cách thêm kiểm tra deadline ngay trong vòng
-lặp node (không chỉ đầu mỗi tầng) trong `planner.hpp`. Không dựng được test tự
-động nhanh tái hiện đúng độ trễ Dijkstra thật (map tổng hợp trong test hội tụ
-quá nhanh trên máy dev) nên đây là cách kiểm tra đáng tin cậy duy nhất:
-
-```bash
-./build/client.exe --dry-run examples/real_setup_m0314_agent_starvation_bug.jsonl \
-  --budget-ms 1500 --refuel-count 1
-# Phải có >= 6/8 xe với mảng hành động THẬT (không phải chỉ [-200]), và
-# "pieces" phải >= 15 (đo được: 19 sau khi sửa, chỉ 4 nếu bug tái xuất hiện).
-```
+Ngân sách tính theo đồng hồ thực và phần tìm kiếm có ngẫu nhiên, nên hai lần chạy cùng đầu vào có thể cho kết
+quả khác nhau.
 
 ## Cấu trúc
 
-```
-src/net/      tls.hpp ws.hpp                     TLS (Schannel) và WebSocket tự viết
-src/proto/    json.hpp wire.hpp                  JSON, định dạng dây HEXUDON, mirror
-src/game/     hex_grid pathfinding simulator     hình học even-r, Bảng 1, mô phỏng luật
-src/plan/     planner.hpp (umbrella)  day_plan.hpp (điều phối pha)  assignment.hpp  strategy.hpp
-  common/     options(+DebugFlags) score fields traffic validate     dùng chung
-  route/      route_table beam rollout local                          dựng lộ trình MỘT xe
-  day/        context (DayContext) hubs passes repair lns finish      lập kế hoạch MỘT ngày,
-              diagnostics assemble recombine                         mỗi pha một hàm phaseX(DayContext&)
-src/client/main.cpp -lws2_32 -lsecur32 -lcrypt32` (xem `run.bat`).
-
-## Thi đấu thật
-
-Đã đối chiếu với tài liệu API chính thức của BTC (transport HTTP) — khớp hoàn
-toàn, không cần chỉnh gì thêm:
-
-- Base URL: `https://procon.ptit.edu.vn`, prefix `/api/v1/matches/{id}`.
-- 6 endpoint: `GET setup`, `POST assignment`, `GET start` (425 nếu chưa mở),
-  `GET state`, `POST actions`, `GET result`. Client tự retry khi gặp 425 ở cả
-  setup/assignment/start.
-- Header `Authorization: Bearer <token>`.
-- `pos = row*width + col`; `map.cells` là mảng 2D (0 đất, 1 đường, 2 núi, 3 ao)
-  — không có sẵn danh sách ô kề, bot tự tính hình học even-r.
-- Ngày đầu tiên = 0.
-- Hướng 0–5 (0=trên-trái, 1=trên-phải, 2=phải, 3=dưới-phải, 4=dưới-trái,
-  5=trái, thuận kim đồng hồ) — **đã kiểm chứng bằng test hình học độc lập**
-  (`test_wire.cpp::testDirectionLabelsMatchOfficialDoc`), không chỉ suy đoán.
-- Mã lỗi `E_NOT_ADJACENT / E_POND / E_STEP_OVERFLOW / E_NO_FUEL / E_BAD_FORMAT
-  / E_RATE_LIMIT` — client nhận diện mọi mã bắt đầu bằng `E_` là bị từ chối.
-
-Copy `.env.example` thành `.env` rồi điền token thật (xem token ở trang "Trận
-của tôi"):
-
-```bash
-cp .env.example .env
-```
-
-Chạy một trận:
-
-```bash
-./build/client.exe MATCH_ID --log logs/match-MATCH_ID.jsonl
-```
-
-Client sẽ: lấy `setup` → tự chọn loại agent bằng mô phỏng và nộp `[0,1,...]` →
-chờ `/start` → mỗi ngày nhận `state`, lập kế hoạch, nộp mảng hướng 0–5 phủ ĐÚNG
-tổng số bước → bị từ chối thì tự nộp lại phương án đứng-yên (luôn hợp lệ) →
-cuối trận lấy `result`.
-
-Tuỳ chọn hay dùng:
+Mọi `#include` là đường dẫn từ `src/` (biên dịch với `-Isrc`).
 
 ```
---budget-ms 4000        trần TRÊN ngân sách lập kế hoạch mỗi ngày — chỉ có tác
-                        dụng khi daySeconds đủ rộng; ngày ngắn vẫn tự co theo
-                        deadline thật (đo được: chi phí 1 lượt gọi mạng chỉ
-                        ~120-140ms, đệm 350ms là đủ, xem README mục dưới)
---refuel-count -1       -1 = tự chọn số xe tiếp liệu bằng mô phỏng; 0/1/2 = ép
---poll-ms 250           chu kỳ poll (BTC bắt >= 200ms, quá nhanh nhận E_RATE_LIMIT/429)
-```
-
-## Chạy khô (không cần mạng / tài khoản)
-
-```bash
-./build/client.exe --dry-run examples/dry_run_official.jsonl --budget-ms 400
-```
-
-File JSONL: dòng đầu là setup, mỗi dòng sau là state một ngày (bỏ dòng `#`).
-In ra stdout: dòng 1 = assignment, mỗi dòng sau = payload actions của một ngày.
-Ngày mai nhận được payload thật của BTC thì dán vào file này để test trước khi
-vào trận.
-
-## Đấu thử offline & xem bot hoạt động
-
-```bash
-./build/arena.exe --matches 10 --seed 1 --budget-ms 300 --verbose        # đấu baseline
-./build/arena.exe --matches 10 --seed 1 --budget-ms 300 --verbose --only 3  # soi 1 trận theo ngày
-./build/arena.exe --matches 6  --seed 7 --budget-ms 300 --mirror --verbose  # planner đấu chính nó
-```
-
-## Test
-
-```bash
-./build.sh tests
-```
-
-6 bộ: hex_grid (hình học even-r đối chiếu bảng parity), pathfinding (chi phí
-theo ô nguồn), simulator (giao thông/kho/nạp liệu/tiêu chí thắng), strategy
-(baseline), planner (đa chặng/hub/kho/validator/assignment), wire (bảng hướng
-0–5 roundtrip, parse ví dụ chính thức, đệm đúng số bước, né đậu trên đường).
-
-### Kiểm tra lại quyết định số xe tiếp liệu trên setup thật
-
-`examples/real_setup_m0305_stranding_bug.jsonl` là setup THẬT lấy từ trận
-`m-0305` (BTC, 2026-07-24) — trận này lộ ra bug thật: bot chọn 0 xe tiếp liệu
-cho map 32×32/8 xe/bình 200/10 ngày, khiến 4/8 xe hết xăng và mất hẳn nửa sau
-trận đấu (167 phần vs đối thủ 278–307). Đã sửa (xem `acceptRefuelCandidate` +
-`protectFuture` theo tỉ lệ trong `planner.hpp`). Kiểm tra lại bất cứ khi nào
-sửa `chooseAssignment`/`protectFuture`:
-
-```bash
-./build/client.exe --dry-run examples/real_setup_m0305_stranding_bug.jsonl 2>&1 >/dev/null | grep setup_ok
-# Phải luôn ra refuels >= 1 (thường 1 hoặc 2, có nhiễu do beam theo đồng hồ —
-# không bao giờ được là 0).
-```
-
-### Kiểm tra lại việc chia ngân sách thời gian công bằng giữa các xe
-
-`examples/real_setup_m0314_agent_starvation_bug.jsonl` là setup+state ngày 0
-THẬT lấy từ trận `m-0314` (BTC, 2026-07-24) — lộ ra bug: `beamSearchPatrol`
-chỉ kiểm tra hết giờ ở ĐẦU mỗi tầng tìm kiếm, không phải từng node. Trên map
-32×32/bình 400 (401 mức nhiên liệu), xe dẫn đầu được chia 117ms nhưng chạy hết
-1398ms — một mình "ăn" gần hết ngân sách của cả lượt — khiến 6/7 xe sau đó
-nhận deadline đã trôi qua, đứng yên cả ngày dù còn 15 điểm chưa ai ghé (pieces
-rơi từ 19 xuống 4). Đã sửa bằng cách thêm kiểm tra deadline ngay trong vòng
-lặp node (không chỉ đầu mỗi tầng) trong `planner.hpp`. Không dựng được test tự
-động nhanh tái hiện đúng độ trễ Dijkstra thật (map tổng hợp trong test hội tụ
-quá nhanh trên máy dev) nên đây là cách kiểm tra đáng tin cậy duy nhất:
-
-```bash
-./build/client.exe --dry-run examples/real_setup_m0314_agent_starvation_bug.jsonl \
-  --budget-ms 1500 --refuel-count 1
-# Phải có >= 6/8 xe với mảng hành động THẬT (không phải chỉ [-200]), và
-# "pieces" phải >= 15 (đo được: 19 sau khi sửa, chỉ 4 nếu bug tái xuất hiện).
-```
-
-## Cấu trúc
-
-```
-src/net/      tls.hpp ws.hpp                     TLS (Schannel) và WebSocket tự viết
-src/proto/    json.hpp wire.hpp                  JSON, định dạng dây HEXUDON, mirror
-src/game/     hex_grid pathfinding simulator     hình học even-r, Bảng 1, mô phỏng luật
-src/plan/     planner.hpp (umbrella) options(+DebugFlags) score fields traffic route_table
-              recombine validate assignment strategy
-  route/      beam.hpp rollout.hpp local.hpp        dựng lộ trình MỘT xe (route_build.hpp gom cả ba)
-  day/        context.hpp (DayContext: trạng thái chung + thước đo) hubs passes repair lns
-              finish diagnostics assemble          mỗi pha một hàm phaseX(DayContext&)
-              day_plan.hpp                          chỉ điều phối thứ tự pha, ~50 dòng
-src/client/   config http_client bot session_ws session_http dry_run main.cpp
+src/game/     hex_grid pathfinding simulator     hình học even-r, chi phí di chuyển, mô phỏng luật
+src/proto/    json wire                          JSON, định dạng gói tin HEXUDON, bản sao trạng thái trận
+src/net/      tls ws                             TLS (Schannel) và WebSocket (RFC 6455)
+src/plan/     planner day_plan assignment strategy
+  common/     options score fields traffic validate     dùng chung
+  route/      route_table beam rollout local            dựng lộ trình một xe
+  day/        context hubs passes repair lns finish     lập kế hoạch một ngày, theo từng pha
+              assemble diagnostics recombine
+src/client/   main bot prematch session_ws session_http dry_run ...
 src/arena/    arena.cpp                          đấu thử offline
-tests/ tools/ mã nguồn test và công cụ đo (ab.sh, selfplay_setup, do_nhan, ...)
-build/        mọi .exe (gitignore); build/old giữ các bản cũ
-docs/         NHAT_KY_TOI_UU.md và tài liệu thiết kế
-examples/     fixture JSONL (setups2026 là bàn đo chuẩn)
+tests/        8 bộ test
+examples/     dữ liệu mẫu để chạy khô
 ```
 
-Gỡ lỗi planner: `HEX_DBG_PHA=1` in một dòng sau mỗi pha (phần, loại, ready, xăng, ms);
-các đèn đo khác xem `DebugFlags` trong `src/plan/options.hpp`.
+## Gỡ lỗi bộ lập kế hoạch
 
-Mọi `#include` dùng đường dẫn từ `src/` (biên dịch với `-Isrc`). Chú thích trong
-code chỉ mô tả việc dòng đó làm; lịch sử thí nghiệm nằm ở `docs/NHAT_KY_TOI_UU.md`.
+Đặt biến môi trường `HEX_DBG_PHA=1` để in một dòng sau mỗi pha (thời gian, số phần, số loại, xăng). Các biến
+gỡ lỗi khác xem `DebugFlags` trong `src/plan/common/options.hpp`.
